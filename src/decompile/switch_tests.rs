@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Switch statements from jump tables: recognition, layout, text and the
 //! tree evaluator. Expected values are computed by hand from the fixture.
 
@@ -299,6 +300,74 @@ fn rounded_switch_checks_each_original_selector_before_rendering_cases() {
         unreachable!()
     };
     *addend = 0;
+    let mismatched = run(&ir, Some(pe_side(4, proof)));
+    assert!(text(&mismatched).contains("__jump_indirect"));
+}
+
+/// Two checks lead to a table over a rounded value, so no arm of one is the
+/// switch. It shows the row, which the recorded rounding has to give.
+#[test]
+fn a_rounded_switch_behind_two_checks_shows_its_row() {
+    let mut ir = table_dispatch();
+    // The first check goes to a second one of the same bound at 0x200.
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![
+            write(
+                "r8",
+                Value::Binary {
+                    op: BinaryOp::ShiftRight,
+                    left: Box::new(and(add(read("rcx"), constant(1)), constant(!1))),
+                    right: Box::new(constant(1)),
+                    bits: 64,
+                },
+            ),
+            dispatch("r8"),
+        ],
+    );
+    ir.blocks[0] = block(
+        0,
+        &[0x200, 3],
+        vec![
+            write("rcx", and(read("rcx"), constant(7))),
+            compare(read("rcx"), constant(3)),
+            branch(0x200, Some("a")),
+        ],
+    );
+    ir.blocks.push(block(
+        0x200,
+        &[3, 0x203],
+        vec![
+            write("rcx", and(read("rdx"), constant(7))),
+            compare(read("rcx"), constant(3)),
+            branch(3, Some("be")),
+        ],
+    ));
+    ir.blocks
+        .push(block(0x203, &[0x100], vec![branch(0x100, None)]));
+    let mut proof = evidence(&[0x10, 0x20, 0x30]);
+    let rounded = |addend| {
+        Some(SelectorProof::RoundedUnsigned {
+            compare_address: 1,
+            source: "rcx".into(),
+            input_upper_bound: 3,
+            addend,
+            mask: !1,
+            shift: 1,
+            calculation_addresses: vec![3],
+        })
+    };
+    proof.selector_proof = rounded(1);
+    let output = run(&ir, Some(pe_side(4, proof.clone())));
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(
+        source.contains("case 0:") && source.contains("case 2:"),
+        "{source}"
+    );
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    proof.selector_proof = rounded(0);
     let mismatched = run(&ir, Some(pe_side(4, proof)));
     assert!(text(&mismatched).contains("__jump_indirect"));
 }
@@ -724,6 +793,159 @@ fn case_labels_merge_runs_of_three_or_more_values() {
     );
     assert_eq!(case_labels(&[3]), "case 3:");
     assert_eq!(case_labels(&[16, 17, 18, 19]), "case 0x10 ... 0x13:");
+}
+
+/// `table_dispatch` with the selector MSVC sign-extends before it compares:
+///
+/// ```text
+/// 0x00: movsxd rcx, dword ptr [rdi]; if (ecx > 3) goto 0x100
+/// 0x03: jmp [0x5000 + rcx * 8]
+/// ```
+///
+/// The extension of a value of `bits` is lifted as `(zext(x) ^ flip) - back`.
+fn extended_dispatch(bits: u16, flip: u64, back: u64) -> FunctionIr {
+    let binary = |op, left, right| Value::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(constant(right)),
+        bits: 64,
+    };
+    let loaded = Value::Extend {
+        value: Box::new(Value::Read {
+            location: Box::new(Location::Memory {
+                address: based("rdi", 0),
+                bits,
+            }),
+        }),
+        bits: 64,
+        signed: false,
+    };
+    let extended = binary(
+        BinaryOp::Subtract,
+        binary(BinaryOp::Xor, loaded, flip),
+        back,
+    );
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            write("rcx", extended),
+            Effect::Flags {
+                op: BinaryOp::Subtract,
+                rule: crate::ir::FlagRule::X86Subtract,
+                left: Value::Read {
+                    location: Box::new(Location::Register {
+                        slice: slice("rcx", 0, 32),
+                    }),
+                },
+                right: Value::Constant { value: 3, bits: 32 },
+                bits: 32,
+            },
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir
+}
+
+#[test]
+fn a_table_addressed_with_the_sign_extension_of_the_compared_value_is_a_switch() {
+    let sign = 0x8000_0000;
+    let output = run(&extended_dispatch(32, sign, sign), Some(table_side()));
+    let shown = text(&output);
+    assert!(shown.contains("switch ("), "{shown}");
+    assert!(!shown.contains("__jump_indirect"), "{shown}");
+    // A narrower value extended to the whole register.
+    for bits in [8, 16] {
+        let sign = 1 << (bits - 1);
+        let output = run(&extended_dispatch(bits, sign, sign), Some(table_side()));
+        let shown = text(&output);
+        assert!(shown.contains("switch ("), "{shown}");
+    }
+    // Another constant makes another value of it, in one place or both.
+    for (flip, back) in [(0x4000_0000, 0x4000_0000), (sign, 0x4000_0000)] {
+        let output = run(&extended_dispatch(32, flip, back), Some(table_side()));
+        let shown = text(&output);
+        assert!(shown.contains("__jump_indirect"), "{shown}");
+    }
+}
+
+/// `table_dispatch` over `value - bias`:
+///
+/// ```text
+/// 0x00: rcx = value - bias; if (rcx > 3) goto 0x100
+/// 0x03: jmp [0x5000 + rcx * 8]
+/// ```
+fn biased_dispatch(value: Value, bias: u64) -> FunctionIr {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            write(
+                "rcx",
+                Value::Binary {
+                    op: BinaryOp::Subtract,
+                    left: Box::new(value),
+                    right: Box::new(constant(bias)),
+                    bits: 64,
+                },
+            ),
+            compare(read("rcx"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir
+}
+
+#[test]
+fn a_switch_over_a_shifted_value_lists_the_values_before_the_shift() {
+    use crate::decompile::{emit::tests::run_profile, profile};
+    let shown_by = |ir: &FunctionIr, profile| run_profile(ir, Some(table_side()), profile);
+    let ir = biased_dispatch(read("rdi"), 9);
+    let output = shown_by(&ir, profile::before_outputs_026());
+    assert!(
+        text(&output).contains("case 0: case 2:"),
+        "{}",
+        text(&output)
+    );
+    let output = shown_by(&ir, profile::current());
+    let shown = text(&output);
+    assert!(shown.contains("switch (rdi)"), "{shown}");
+    assert!(shown.contains("case 9: case 0xb:"), "{shown}");
+    assert!(shown.contains("case 0xa:"), "{shown}");
+    assert!(shown.contains("case 0xc:"), "{shown}");
+    traces(&ir, &output);
+    // movsx ecx, byte ptr [rdi]; sub ecx, 9, with both subtractions in one.
+    let byte = Value::Extend {
+        value: Box::new(Value::Read {
+            location: Box::new(Location::Memory {
+                address: based("rdi", 0),
+                bits: 8,
+            }),
+        }),
+        bits: 64,
+        signed: false,
+    };
+    let flipped = Value::Binary {
+        op: BinaryOp::Xor,
+        left: Box::new(byte),
+        right: Box::new(constant(0x80)),
+        bits: 64,
+    };
+    let ir = biased_dispatch(flipped, 0x89);
+    let output = shown_by(&ir, profile::current());
+    let shown = text(&output);
+    assert!(shown.contains("case 9: case 0xb:"), "{shown}");
+    assert!(!shown.contains("^ 0x80)) {"), "{shown}");
+    traces(&ir, &output);
+    // `rdi + 9` is 0 for a negative value: no case a reader would write.
+    let output = shown_by(
+        &biased_dispatch(read("rdi"), 9_u64.wrapping_neg()),
+        profile::current(),
+    );
+    let shown = text(&output);
+    assert!(shown.contains("case 0: case 2:"), "{shown}");
 }
 
 /// The variable an unoptimized function keeps in its frame: the 64 bits at

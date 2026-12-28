@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Saved annotations through the `zword` CLI and the `zword-mcp` server:
 //! set, show at read time, list, export and import, and concurrent writers
 //! in separate processes on one store.
@@ -770,7 +771,7 @@ fn every_page_and_excerpt_shows_the_lines_of_the_whole_answer() {
         for offset in (0..count).rev() {
             let page = server.call(
                 "decompile",
-                json!({"binary_id": id, "address": "0x1000", "offset": offset, "max_bytes": 1}),
+                json!({"binary_id": id, "address": "0x1000", "offset": offset, "max_bytes": 1, "readable": false}),
             );
             let line = page["pseudocode"].as_str().unwrap();
             assert_eq!(line.lines().count(), 1, "{page}");
@@ -779,7 +780,7 @@ fn every_page_and_excerpt_shows_the_lines_of_the_whole_answer() {
         pages.reverse();
         let whole = server.call(
             "decompile",
-            json!({"binary_id": id, "address": "0x1000", "max_bytes": 65536, "max_reply_bytes": 262144}),
+            json!({"binary_id": id, "address": "0x1000", "max_bytes": 65536, "max_reply_bytes": 262144, "readable": false}),
         );
         assert_eq!(whole["complete_text"], true, "{whole}");
         let text = whole["pseudocode"].as_str().unwrap();

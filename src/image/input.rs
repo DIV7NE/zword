@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::fs::File;
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -12,14 +13,14 @@ use crate::dyld_sparse::SparseSource;
 const PAGE_BYTES: usize = 4096;
 
 /// Pages of a [`PagedSnapshot`] of `len` bytes kept resident per sweep
-/// worker: an eighth of the snapshot, at least 256 KiB and at most 1 MiB.
+/// worker: an eighth of the snapshot, at least 256 KiB and at most 8 MiB.
 /// A worker reads around the function it analyzes and the callees and data
 /// that function names, so what it needs at once grows with the image far
 /// more slowly than the image does.
 pub(crate) fn pages_per_worker(len: u64) -> usize {
     usize::try_from(len / PAGE_BYTES as u64 / 8)
         .unwrap_or(usize::MAX)
-        .clamp(64, 256)
+        .clamp(64, 2048)
 }
 
 /// One image reader used by both native metadata parsers and mapped byte reads.
@@ -884,7 +885,8 @@ mod tests {
         assert_eq!(pages_per_worker(440_264), 64);
         assert_eq!(pages_per_worker(2_818_208), 86);
         assert_eq!(pages_per_worker(8 * 1024 * 1024), 256);
-        assert_eq!(pages_per_worker(u64::MAX), 256);
+        assert_eq!(pages_per_worker(64 * 1024 * 1024), 2048);
+        assert_eq!(pages_per_worker(u64::MAX), 2048);
     }
 
     /// A read that keeps nothing serves the verified bytes, resident or

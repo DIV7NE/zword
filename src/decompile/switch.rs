@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Switch statements from recovered jump tables.
 //!
 //! The graph records a jump table as evidence: the table's address, the
@@ -78,6 +79,51 @@ pub struct Switch {
     /// 89). The jump itself reads only the address, which is often computed in
     /// the selector's register.
     pub read_at_jump: bool,
+}
+
+impl Switch {
+    /// Test the value the selector was made from. For `switch (c)` with the
+    /// cases 9 to 13 a compiler compares and indexes with `c - 9`; the cases
+    /// are the source's again when the switch reads `c`. The sign extension
+    /// of a narrower `c` is `(zext(c) ^ s) - s`, `s` its sign bit, and its
+    /// subtraction may be one with that of the 9: the switch reads the
+    /// unextended `c` then, as an unsigned value. A case that would be
+    /// negative as a signed value, or would wrap, keeps the switch as it is.
+    pub(super) fn undo_bias(&mut self, function: &Function) {
+        let Some((mut base, added)) = unbiased(function, self.sel) else {
+            return;
+        };
+        let bits = function.value(self.sel).bits;
+        let taken = added.wrapping_neg() & mask(bits);
+        let mut highest = mask(bits) >> 1;
+        let mut flipped = 0;
+        if let Op::Bin(BinaryOp::Xor, wide, sign) = function.value(base).op
+            && let Op::Const(sign) = function.value(sign).op
+        {
+            // Another flipped value has no case a reader knows.
+            let Op::Ext { signed: false, v } = function.value(wide).op else {
+                return;
+            };
+            let narrow = function.value(v).bits;
+            if narrow == 0 || sign.get() != 1 << (narrow - 1) {
+                return;
+            }
+            (base, highest, flipped) = (v, mask(narrow), sign.get());
+        }
+        let source = |value: u64| {
+            let value = u128::from(value).checked_add(taken)?;
+            (value <= highest).then(|| u64::try_from(value ^ flipped).ok())?
+        };
+        let cases: Option<Vec<_>> = self
+            .cases
+            .iter()
+            .map(|&(value, target)| Some((source(value)?, target)))
+            .collect();
+        if let Some(cases) = cases {
+            self.cases = cases;
+            self.sel = base;
+        }
+    }
 }
 
 /// The switches of a function, by dispatch block.
@@ -231,6 +277,56 @@ struct Evaluate<'a> {
     /// (`x`, where the selector is `x - 97`), as a byte table right after
     /// its jump is: that value and the constant added to it.
     unbiased: Option<(ValueId, u128)>,
+    /// The value whose extension the selector is the low bits of
+    /// ([`extended`]): it equals the selector.
+    extended: Option<ValueId>,
+}
+
+/// The value `x` when `sel` is the low bits of its extension and is `x`
+/// itself for each of `0 ..= high`. MSVC extends the selector first
+/// (`movsxd rax, [m]` or `movsx rax, cl`; `cmp eax, 5`) and addresses the
+/// table with the whole register. A sign extension may be spelled
+/// `(zext(x) ^ s) - s`, `s` the sign bit of `x`.
+fn extended(function: &Function, sel: ValueId, high: u64) -> Option<ValueId> {
+    let Op::Extract { lo: 0, v: whole } = function.value(sel).op else {
+        return None;
+    };
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    let (inner, signed) = match function.value(whole).op {
+        Op::Ext { signed, v } => (v, signed),
+        Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), flipped, back) => {
+            let Op::Bin(BinaryOp::Xor, wide, sign) = function.value(flipped).op else {
+                return None;
+            };
+            let Op::Ext { signed: false, v } = function.value(wide).op else {
+                return None;
+            };
+            let bits = function.value(v).bits;
+            let back = match op {
+                BinaryOp::Add => constant(back)?.wrapping_neg() & mask(function.value(whole).bits),
+                _ => constant(back)?,
+            };
+            if !(1..=64).contains(&bits) || back != 1 << (bits - 1) || constant(sign)? != back {
+                return None;
+            }
+            (v, true)
+        }
+        _ => return None,
+    };
+    let (narrow, bits) = (function.value(inner).bits, function.value(sel).bits);
+    // Of a narrower value, the selector is also the bits the extension
+    // adds, which are zero as long as the value has no sign.
+    let same = match narrow.cmp(&bits) {
+        std::cmp::Ordering::Equal => true,
+        std::cmp::Ordering::Less => {
+            u128::from(high) <= mask(narrow.checked_sub(u16::from(signed))?)
+        }
+        std::cmp::Ordering::Greater => false,
+    };
+    same.then_some(inner)
 }
 
 /// The value and constant whose sum `sel` is.
@@ -353,7 +449,7 @@ impl Evaluate<'_> {
     }
 
     fn eval(&mut self, id: ValueId) -> Option<u128> {
-        if id == self.sel {
+        if id == self.sel || Some(id) == self.extended {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if let Some((base, bias)) = self.unbiased
@@ -535,6 +631,9 @@ fn recover_one(
     // a switch only where a guard before it admits no row above the bound,
     // with the clamp evaluated for each admitted value.
     let clamped = evidence.encoding == crate::aarch64_jump_table::CLAMPED_ENCODING;
+    if let Some(SelectorProof::Tracked { upper_bound }) = evidence.selector_proof {
+        return recover_tracked(function, dispatch, evidence, u64::from(upper_bound));
+    }
     if evidence.default_address.is_none() && !clamped {
         return recover_masked(function, dispatch, evidence);
     }
@@ -586,6 +685,7 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    let extended = extended(function, sel, high);
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -611,6 +711,7 @@ fn recover_one(
             selects: clamped || clamps,
             unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
                 .and_then(|_| unbiased(function, sel)),
+            extended,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -698,6 +799,7 @@ fn recover_masked(
             memo: Default::default(),
             selects: false,
             unbiased: None,
+            extended: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -713,6 +815,116 @@ fn recover_masked(
     Some(Switch {
         sel,
         // No guard: the dispatch block stands in, which no guard's arm is.
+        guard: dispatch,
+        cases,
+        image: read.into_iter().collect(),
+        assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
+    })
+}
+
+/// The switch of a table whose selector the graph bounds over every path to
+/// the jump (`jump_table::SelectorProof::Tracked`): one of `0 ..= high`, with
+/// a row for each, so the switch needs no default.
+///
+/// The selector is the first value on the way from the target expression to
+/// its operands that picks every row: the target, evaluated with it set to
+/// each number and loads served from the table's bytes, is the destination of
+/// that number's row. That is the register the table is read with. A value it
+/// is only the extension of is shown instead.
+fn recover_tracked(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    high: u64,
+) -> Option<Switch> {
+    if high >= MAX_CASES || evidence.entries.len() as u64 != high + 1 {
+        return None;
+    }
+    let block = function.blocks.get(dispatch as usize)?;
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let table = table_bytes(evidence)?;
+    let picks = |sel: ValueId| {
+        let mut read = BTreeMap::new();
+        for entry in &evidence.entries {
+            let mut evaluate = Evaluate {
+                function,
+                sel,
+                reload: None,
+                reloaded: None,
+                forward: false,
+                value: u128::from(entry.index),
+                table: &table,
+                read: std::mem::take(&mut read),
+                nodes: 0,
+                memo: Default::default(),
+                selects: false,
+                unbiased: None,
+                extended: None,
+            };
+            if evaluate.eval(*target) != Some(u128::from(entry.target_address)) {
+                return None;
+            }
+            read = evaluate.read;
+        }
+        Some(read)
+    };
+    let mut pending = std::collections::VecDeque::from([*target]);
+    let mut seen = Vec::new();
+    let (mut sel, mut read) = loop {
+        let id = pending.pop_front()?;
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_EXPRESSION_NODES {
+            return None;
+        }
+        seen.push(id);
+        let op = &function.values.get(id as usize)?.op;
+        if matches!(op, Op::Const(_)) {
+            continue;
+        }
+        if id != *target
+            && let Some(read) = picks(id)
+        {
+            break (id, read);
+        }
+        match op {
+            Op::Bin(_, a, b) => pending.extend([*a, *b]),
+            Op::Not(a) | Op::Neg(a) => pending.push_back(*a),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => pending.push_back(*v),
+            Op::Load { addr, .. } => pending.push_back(*addr),
+            _ => {}
+        }
+    };
+    // Below the sign bit of the narrower value both extensions keep it.
+    while let Op::Ext { v, .. } = function.value(sel).op
+        && u128::from(high) <= mask(function.value(v).bits.checked_sub(1)?)
+        && let Some(again) = picks(v)
+    {
+        (sel, read) = (v, again);
+    }
+    if let Some(inner) = extended(function, sel, high)
+        && let Some(again) = picks(inner)
+    {
+        (sel, read) = (inner, again);
+    }
+    let mut cases = Vec::with_capacity(evidence.entries.len());
+    for entry in &evidence.entries {
+        let next = targets
+            .iter()
+            .copied()
+            .find(|&next| function.blocks[next as usize].start == entry.target_address)?;
+        cases.push((u64::from(entry.index), next));
+    }
+    Some(Switch {
+        sel,
+        // No arm of one guard is the switch: the dispatch block stands in.
         guard: dispatch,
         cases,
         image: read.into_iter().collect(),
@@ -798,7 +1010,30 @@ pub fn recover_with(
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloads, clamps) {
+        let dispatch = index as BlockId;
+        // Several checks may lead to a table over a rounded value, or the
+        // checked value may be folded into the rounding. The rows are bounded
+        // all the same, by the rounding of the largest value.
+        let rounded = || match evidence.selector_proof {
+            Some(SelectorProof::RoundedUnsigned {
+                input_upper_bound,
+                addend,
+                mask,
+                shift,
+                ..
+            }) => {
+                let high = (evidence.entries.len() as u64).checked_sub(1)?;
+                let largest = input_upper_bound.checked_add(addend)? & mask;
+                if largest.checked_shr(shift.into())? != high {
+                    return None;
+                }
+                recover_tracked(function, dispatch, evidence, high)
+            }
+            _ => None,
+        };
+        if let Some(switch) =
+            recover_one(function, dispatch, evidence, reloads, clamps).or_else(rounded)
+        {
             switches.insert(index as BlockId, switch);
         }
     }

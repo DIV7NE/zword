@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Text of the C-like emitter: the statement tree printed as bounded
 //! pseudocode lines whose tokens carry provenance.
 //!
@@ -10897,6 +10898,9 @@ fn emit_with(
     );
     for switch in switches.values_mut() {
         switch.read_at_jump = profile.has_outputs_026();
+        if switch.read_at_jump {
+            switch.undo_bias(function);
+        }
     }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.

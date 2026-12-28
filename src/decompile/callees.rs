@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Names and declared prototypes of call targets, read from the tables of
 //! the pinned binary.
 //!
@@ -1344,8 +1345,9 @@ fn data_symbol(macho: bool, kind: &str, executable: bool) -> bool {
     }
 }
 
-/// Bytes of read-only string sections kept per image.
-const MAX_STRING_SECTION_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes of read-only string sections kept per image. The `.rdata` of a
+/// browser is about 57 MiB.
+const MAX_STRING_SECTION_BYTES: usize = 128 * 1024 * 1024;
 /// Data symbols kept per image.
 const MAX_DATA_SYMBOLS: usize = 1 << 20;
 /// Longest string, in characters, printed as a literal.

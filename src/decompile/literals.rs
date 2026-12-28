@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Constant addresses printed as what they point at (semantic profiles with
 //! `PassSet::CONSTANT_LITERALS`, docs/pseudocode-semantics.md "Constant
 //! addresses").
@@ -37,9 +38,9 @@ use super::id_hash::{IdMap, IdSet};
 use crate::ir::BinaryOp;
 
 /// Distinct constants looked up per function.
-pub const MAX_CONSTANTS: usize = 128;
+pub const MAX_CONSTANTS: usize = 1024;
 /// Per-function budget for forward string probes.
-pub const MAX_BYTES: usize = 128 * 1024;
+pub const MAX_BYTES: usize = 1024 * 1024;
 /// Bytes searched for the end of one string.
 pub const MAX_STRING_BYTES: usize = 4096;
 /// Bytes read first for one string; a longer one is read again whole.
@@ -951,12 +952,18 @@ pub struct Literal {
 /// and the string must read as text: at least two characters of valid
 /// UTF-8 (or UTF-16 on PE), with no control character other than tab,
 /// line feed and carriage return. The string must end within
-/// [`MAX_STRING_BYTES`] bytes.
+/// [`MAX_STRING_BYTES`] bytes. On PE a string may also follow other data,
+/// such as a pointer or a GUID, when it is [`plain_text`] at an aligned
+/// address.
 pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
     let bytes = &window.bytes;
     let starts = window.pure || matches!(window.previous, None | Some(0));
+    let after_data = !starts && window.wide && address.is_multiple_of(4);
+    if !starts && !after_data {
+        return None;
+    }
     if window.is_utf16(address) {
-        if !starts || bytes.first() == Some(&0) {
+        if bytes.first() == Some(&0) {
             return None;
         }
         let units: Vec<u16> = bytes
@@ -973,14 +980,14 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
         if text.chars().count() < 2 || !text.chars().all(textual) {
             return None;
         }
+        if after_data && !plain_text(&text) {
+            return None;
+        }
         let (body, truncated) = escape_chars(text.chars(), true);
         return Some(Literal {
             text: format!("L\"{body}\""),
             truncated: truncated.then_some(units.len() * 2),
         });
-    }
-    if !starts {
-        return None;
     }
     let end = bytes.iter().position(|&byte| byte == 0)?;
     let run = &bytes[..end];
@@ -989,12 +996,21 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
         if text.chars().count() < 2 || !text.chars().all(textual) {
             return None;
         }
+        if after_data && !plain_text(text) {
+            return None;
+        }
     }
     let (body, truncated) = escape_bytes(run);
     Some(Literal {
         text: format!("\"{body}\""),
         truncated: truncated.then_some(run.len()),
     })
+}
+
+/// Text no number or pointer is likely to spell: at least four characters,
+/// all of them ASCII.
+fn plain_text(text: &str) -> bool {
+    text.len() >= 4 && text.is_ascii()
 }
 
 /// A character text holds: not a control character other than tab, line

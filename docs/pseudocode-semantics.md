@@ -1,3 +1,4 @@
+<!-- Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md. -->
 # zword pseudocode semantics
 
 zword's native decompiler renders a function as C-like pseudocode (semantic profile 36 and later, `src/decompile/emit_text.rs`). The text uses C notation with explicit fixed-width operations. The native replay harness (`benchmarks/replay/native-replay`) uses a translator, `include/zword.h` and a runtime to compare supported cases with the original machine code.
@@ -745,6 +746,28 @@ The instruction gives the lane width. The argument and return types are inferred
 When the completed function has an unambiguous scalar parameter, `library_types.inferred` can record the same `float` or `double` shown in its header. The evidence describes the lane the arithmetic reads. A conflicting type, an incomplete result or a function identified as part of another frame can leave the record absent. The counts of parameters typed by library declarations stay unchanged.
 
 The helpers in `include/zword.h` apply the instruction under the supplied MXCSR, including rounding and subnormal handling. Replay stops for unmasked exceptions. Integer memory keeps its bit pattern through `zw_as_float` or `zw_as_double` on input and `zw_bits32` or `zw_bits64` on output. These operations copy the representation, preserving signed zeros and NaN payloads.
+
+## Readable floating-point arithmetic
+
+`decompile` with `readable_floats: true` (CLI `--readable-floats`) rewrites the text of one answer. The stored pseudocode, its lines and its artifact IDs do not change, and the option is off by default (`src/readable_floats.rs`).
+
+- A scalar SSE addition, subtraction, multiplication, division, square root, minimum, maximum or conversion from a signed integer prints as C: `v1 * 0.45f /* 0x140002000 */`, `sqrtf(v2)`, `v1 < v2 ? v1 : v2`, `(float)(int32_t)rcx`. The text is the value of the low lane. The register keeps its other lanes, and rounding follows MXCSR.
+- A constant is read from a segment that is not mapped writable. Its address stays in a comment. A NaN or an infinity has no literal and stays a load.
+- `zw_as_float(x)` and `zw_as_double(x)` read the bits of an integer or a field as a number, as in the scalar form above.
+- A flag condition gets the comparison that set the flags as a comment: `__x86_cond_be(v4) /* !(v3 > 1.0f) */`. The comment includes the unordered case. A flags variable that is set more than once gets no comment.
+- An operation with another MXCSR value or a visible exception flag, a packed operation and a conversion to an integer keep their intrinsic.
+
+The answer's `readable_floats` gives the number of changes (`rewritten`). An answer of line records (`with_evidence`, `compact_evidence`) keeps the stored text.
+
+## Readable text
+
+`decompile` with `--readable` (MCP: the default; `readable: false` gives the stored text) shortens the text of one answer (`src/readable.rs`). It includes the floating-point form above. The stored pseudocode, its lines and its artifact IDs do not change.
+
+- `&g_180123450` prints as `&CFoo::vftable /* 0x180123450 */` when RTTI or a symbol names the class of that table.
+- Calls lose `/* arguments inferred */`. The answer's note says it once, and `/*?*/` still marks a doubtful argument.
+- `*(uint8_t*)(p + 2 /* 8 bytes */)` prints as `*(uint8_t*)((char*)p + 8)`.
+- `*(uint64_t*)(rsp - 0x18)` prints as `local_18` and its address as `&local_18`. `rsp` is its value at entry. Accesses that overlap keep their cast: `*(uint32_t*)((char*)&local_18 + 0x4)`. The line that opens the function lists the slots.
+- `x = x + n` prints as `x += n`.
 
 ## Floating-point arguments and results (Microsoft x64)
 

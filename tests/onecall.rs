@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! The one-call agent tools through the `zword` binary, each from an empty
 //! store and given only a file path, and the run-to-completion sweep.
 //!
@@ -771,6 +772,75 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_pe() {
     );
 }
 
+/// Hand-assembled SSE code of three blocks, which the scalar form of a
+/// single block does not cover:
+///
+/// | address     | bytes                   | instruction                      |
+/// |-------------|-------------------------|----------------------------------|
+/// | 0x140001000 | f3 0f 59 05 f8 0f 00 00 | mulss xmm0, dword [0x140002000]  |
+/// | 0x140001008 | 85 c9                   | test ecx, ecx                    |
+/// | 0x14000100a | 74 01                   | je 0x14000100d                   |
+/// | 0x14000100c | 90                      | nop                              |
+/// | 0x14000100d | c3                      | ret                              |
+#[test]
+fn readable_floats_change_the_printed_text_and_nothing_else() {
+    let mut code = vec![0xf3, 0x0f, 0x59, 0x05, 0xf8, 0x0f, 0, 0];
+    code.extend([0x85, 0xc9, 0x74, 0x01, 0x90, 0xc3]);
+    let image = fixtures::pe64_sections(&code, &0.45_f32.to_le_bytes());
+    let cold = Cold::new("onecall-floats", &image);
+    let plain = cold.cold("decompile", &["0x140001000"]);
+    let shown = cold.cold("decompile", &["0x140001000", "--readable-floats"]);
+    let text = |answer: &Value| answer["pseudocode"].as_str().unwrap().to_owned();
+    let (exact, readable) = (text(&plain), text(&shown));
+    assert!(
+        exact.contains("__x86_float_bits32_multiply__xmm0(mxcsr=mxcsr, "),
+        "{exact}"
+    );
+    assert!(plain.get("readable_floats").is_none());
+    assert!(
+        readable.contains(" * 0.45f /* 0x140002000 */"),
+        "{readable}"
+    );
+    assert!(!readable.contains("__x86_float"), "{readable}");
+    assert_eq!(readable.lines().count(), exact.lines().count());
+    assert_eq!(shown["readable_floats"]["rewritten"], 1);
+    // The answer pins the same stored artifact.
+    assert_eq!(shown["decompilation"], plain["decompilation"]);
+    let evidence = cold.cold("decompile", &["0x140001000", "--evidence"]);
+    assert_eq!(evidence["decompilation"], plain["decompilation"]);
+}
+
+/// | address     | bytes          | instruction         |
+/// | ----------- | -------------- | ------------------- |
+/// | 0x140001000 | 48 83 ec 28    | sub rsp, 0x28       |
+/// | 0x140001004 | 48 89 4c 24 30 | mov [rsp+0x30], rcx |
+/// | 0x140001009 | 48 8d 4c 24 30 | lea rcx, [rsp+0x30] |
+/// | 0x14000100e | e8 0d 00 00 00 | call 0x140001020    |
+/// | 0x140001013 | 48 83 c4 28 c3 | add rsp, 0x28; ret  |
+/// | 0x140001020 | 48 ff 01 c3    | inc [rcx]; ret      |
+#[test]
+fn readable_text_names_the_stack_and_drops_the_mark_of_every_call() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0x4c, 0x24, 0x30];
+    code.extend([0x48, 0x8d, 0x4c, 0x24, 0x30, 0xe8, 0x0d, 0, 0, 0]);
+    code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x48, 0xff, 0x01, 0xc3]);
+    let image = fixtures::pe64_sections(&code, &[0; 8]);
+    let cold = Cold::new("onecall-readable", &image);
+    let plain = cold.cold("decompile", &["0x140001000"]);
+    let shown = cold.cold("decompile", &["0x140001000", "--readable"]);
+    let text = |answer: &Value| answer["pseudocode"].as_str().unwrap().to_owned();
+    let (exact, readable) = (text(&plain), text(&shown));
+    assert!(exact.contains("/* arguments inferred */"), "{exact}");
+    assert!(plain.get("readable").is_none());
+    assert!(!readable.contains("arguments inferred */"), "{readable}");
+    assert!(!readable.contains("(rsp + 8)"), "{readable}");
+    assert!(shown["readable"]["note"].is_string(), "{shown}");
+    assert_eq!(readable.lines().count(), exact.lines().count());
+    // The answer pins the same stored artifact.
+    assert_eq!(shown["decompilation"], plain["decompilation"]);
+}
+
 /// `fixtures::pe64()` with split-out blocks described by chained unwind
 /// records (x64 exception handling: an `UNWIND_INFO` with
 /// `UNW_FLAG_CHAININFO`, 4, in bits 3..8 of its first byte, is followed by
@@ -1397,7 +1467,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         let name = path.rsplit('/').next().unwrap();
         assert!(
             name == "function-index-v6.zwi"
-                || name == "quick-references-v4.zwi"
+                || name == "quick-references-v5.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
                 || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
@@ -1436,7 +1506,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
     let other = cold.store("store-again");
     ok(&other, &["prepare", &cold.path, "--wait"]);
     let repeated = tree_digests(&other);
-    for name in ["function-index-v6.zwi", "quick-references-v4.zwi"] {
+    for name in ["function-index-v6.zwi", "quick-references-v5.zwi"] {
         let find = |tree: &std::collections::BTreeMap<String, String>| {
             tree.iter()
                 .find(|(path, _)| path.ends_with(name))

@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,13 @@ pub use export::{
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
 /// Maximum number of result batches that can share a pack and directory barrier.
 const MAX_PACK_GROUP_BATCHES: usize = 4;
+/// The same for a sweep of at least [`LARGE_SWEEP`] candidates. A group costs
+/// a pack file, its checks and its barriers whatever it holds, and on Windows
+/// a virus scan of each: with small groups the workers of a large sweep wait
+/// for publication. A run that is stopped analyzes its last groups again.
+const LARGE_PACK_GROUP_BATCHES: usize = 16;
+/// Candidates from which a sweep publishes large groups.
+const LARGE_SWEEP: usize = 16 * 1024;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RESULT_BYTES: u64 = 4096;
@@ -9193,7 +9201,7 @@ impl SweepRunner {
     ) -> Result<()> {
         let batch_count = rows.len().div_ceil(MAX_SWEEP_SLICE_CANDIDATES);
         ensure!(
-            (2..=MAX_PACK_GROUP_BATCHES).contains(&batch_count) && *linked_chunks <= batch_count,
+            (2..=LARGE_PACK_GROUP_BATCHES).contains(&batch_count) && *linked_chunks <= batch_count,
             "invalid grouped result publication"
         );
         let results = self.directory.join("results");

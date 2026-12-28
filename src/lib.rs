@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 // `unsafe` is denied for the whole package by `[lints.rust]` in Cargo.toml.
 // Test builds are exempt: the emulator tests run fixed instruction bytes on
 // the host CPU and the import-path tests call libc to set up fixtures.
@@ -222,6 +223,8 @@ pub mod quick_refs;
 mod r5900;
 pub mod raw_firmware;
 pub mod raw_firmware_cli;
+pub mod readable;
+pub mod readable_floats;
 #[cfg(test)]
 mod recursion_probe;
 pub mod references;

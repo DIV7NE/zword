@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
@@ -549,7 +550,7 @@ fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str>
             "1-8 instructions joined by ';'. Lowercase mnemonics, aliases, * or a|b. Positional operands include _ wildcard, reg, classes r8/r16/r32/r64/xmm/ymm/zmm/seg or x/w/simd, reg=<name> or bare unambiguous names. Bare x86 r8 is a class. imm, imm=<n> or bare signed decimal/0x hex at operand width. mem or mem:base=<reg>:disp=<n>:addr=<n> with any subset. ->name or ->0xaddress matches direct transfers or import slots. Try mov ecx, imm; call ->CreateFileW.",
         ),
         ("search_instructions", "source") => Some(
-            "auto (default) uses saved sweep graphs or falls back to linear. functions uses sweep graphs only. linear scans code.",
+            "auto (default) is linear, or sweep graphs where it cannot be. functions uses sweep graphs only. linear scans code.",
         ),
         ("search_constants" | "search_instructions", "cursor") => {
             Some("Use next_cursor and leave other arguments unchanged.")
@@ -4770,6 +4771,8 @@ struct DecompileOneCallRequest {
     pdb: Option<bool>,
     /// Load the ELF's own DWARF first (default true); false also skips pdb.
     debug_info: Option<bool>,
+    /// Short text for reading (default true); false is exact.
+    readable: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -5828,6 +5831,8 @@ impl Zword {
             .map(|bytes| bytes as usize);
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
+        // On for decompile unless the call says no.
+        let readable = arguments["readable"].as_bool();
         // decompile finds and loads a PE's PDB first (pdb false skips it).
         let debug_info = (tool == "decompile").then(|| arguments["debug_info"] != false);
         let pdb = debug_info.map(|load| load && arguments["pdb"] != false);
@@ -6098,6 +6103,9 @@ impl Zword {
                     } else {
                         shape_answer(value)
                     };
+                    if tool == "decompile" && readable != Some(false) {
+                        zword::readable::apply(session, &mut value);
+                    }
                     if value.is_object() {
                         onecall::explain_partial(session, &mut value);
                         onecall::note_load_address(session, &mut value);
@@ -11862,6 +11870,9 @@ impl Zword {
         if request.debug_info == Some(false) {
             arguments["debug_info"] = json!(false);
         }
+        if let Some(readable) = request.readable {
+            arguments["readable"] = json!(readable);
+        }
         let memo = if request.entry {
             "image_entry".to_owned()
         } else if let Some(export) = &request.export {
@@ -13459,7 +13470,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Find instruction sequences by mnemonic and operand constraints (x86-64, i386, AArch64; other architectures return unsupported), from path or binary_id. Start broad with a mnemonic or value, then narrow after observing hits; guessed displacements or registers can miss the target. Use reg=<name> for an exact register (for example reg=r8); bare x86 r8 means the 8-bit register class. Example patterns: \"sub rsp, imm; mov r64, mem:base=rcx\", \"bl ->malloc\", \"call ->CreateFileW\". Hits come from the stored function graphs of a sweep when one exists (reached function_graph, reached_in its entry) or from a linear decode of executable sections (reached linear_scan; may include data decoded as code). Rows: address, bytes, text (or instructions for a sequence), function. Paged with cursor/next_cursor; total or total_at_least; partial says why (time_budget, sweep_incomplete, ...)."
+        description = "Find instruction sequences by mnemonic and operand constraints (x86-64, i386, AArch64; other architectures return unsupported), from path or binary_id. Start broad with a mnemonic or value, then narrow after observing hits; guessed displacements or registers can miss the target. Use reg=<name> for an exact register (for example reg=r8); bare x86 r8 means the 8-bit register class. Example patterns: \"sub rsp, imm; mov r64, mem:base=rcx\", \"bl ->malloc\", \"call ->CreateFileW\". Hits come from a linear decode of executable sections (reached linear_scan; may include data decoded as code) or, with source functions, from stored sweep graphs (reached function_graph, reached_in its entry). Rows: address, bytes, text (or instructions for a sequence), function. Paged with cursor/next_cursor; total or total_at_least; partial says why (time_budget, sweep_incomplete, ...)."
     )]
     async fn search_instructions(
         &self,
@@ -22646,6 +22657,7 @@ mod tests {
             types: None,
             pdb: None,
             debug_info: None,
+            readable: None,
         })
     }
 
@@ -25940,8 +25952,9 @@ mod tests {
         // instructions_at and read_decompilation: 36,645. The debug_info
         // opt-out of decompile (embedded DWARF loads by default) added 126
         // (32,007 to 32,133). The name_sources option of list_functions
-        // added 122 (32,255).
-        assert!(bytes <= 32_255, "compact catalog grew to {bytes} bytes");
+        // added 122 (32,255), the readable option of decompile
+        // 111 (32,366).
+        assert!(bytes <= 32_366, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;

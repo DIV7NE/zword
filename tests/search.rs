@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Code search over hand-assembled images: expected addresses and offsets
 //! are the literals documented in `common/native_fixtures.rs` or derived here
 //! from the bytes written, not from the tool's output.
@@ -318,7 +319,21 @@ fn searches_follow_published_graph_pins_across_sweep_pages() -> Result<()> {
             },
         )
     })?;
-    assert_eq!(addresses(&constant), [expected]);
+    assert_eq!(addresses(&constant), [expected.clone()]);
+    // By default the index of the linear decode answers, sweep or not.
+    let default = with_session(&root, &id, |session| {
+        search::search_constants(
+            session,
+            &ConstSearch {
+                value: Some((count - 1).to_string()),
+                place: Some("code".into()),
+                paging: paging(8),
+                ..ConstSearch::default()
+            },
+        )
+    })?;
+    assert_eq!(default["source"]["kind"], "linear_scan");
+    assert_eq!(addresses(&default), [expected]);
     for answer in [last, constant] {
         assert_eq!(
             answer["hits"][0]["reached_in"]["graph_artifact_id"],

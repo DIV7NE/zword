@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Guarded x86-64 dispatch tables in the forms the fixed sequence of
 //! [`super::infer_guarded`] does not cover:
 //!
@@ -213,7 +214,7 @@ impl EntryStates {
     }
 }
 
-fn gpr(register: Register) -> Option<usize> {
+pub(super) fn gpr(register: Register) -> Option<usize> {
     let full = register.full_register();
     (Register::RAX..=Register::R15)
         .contains(&full)
@@ -223,7 +224,7 @@ fn gpr(register: Register) -> Option<usize> {
 /// Registers a callee preserves: RBX, RBP, RSP and R12 to R15 under the
 /// System V AMD64 ABI, and RSI and RDI as well under the Microsoft x64
 /// convention.
-fn preserved(format: &str, index: usize) -> bool {
+pub(super) fn preserved(format: &str, index: usize) -> bool {
     matches!(index, 3 | 4 | 5 | 12..=15) || (format == "pe" && matches!(index, 6 | 7))
 }
 
@@ -1362,7 +1363,7 @@ fn evaluate_records(
     })
 }
 
-fn table_encoding(
+pub(super) fn table_encoding(
     row_bytes: u8,
     signed: bool,
     base: Option<u64>,
@@ -1457,12 +1458,12 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
         .then_some(())
 }
 
-const REGISTER_NAMES: [&str; 16] = [
+pub(super) const REGISTER_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
 ];
 
-fn register_is_high_byte(register: Register) -> bool {
+pub(super) fn register_is_high_byte(register: Register) -> bool {
     matches!(
         register,
         Register::AH | Register::BH | Register::CH | Register::DH
@@ -1503,8 +1504,19 @@ fn row_address(
     if unoptimized && let Some((address, scale)) = unoptimized_row_address(instruction, registers) {
         return Some((address, scale, None));
     }
-    let index = gpr(instruction.memory_index())?;
-    if instruction.memory_index().size() != 8 {
+    // With a scale of one, the encoding may name the two registers in either
+    // order: MSVC reads a byte map as `[rax + rbase + rva]` too.
+    let (mut index_register, mut base_register) =
+        (instruction.memory_index(), instruction.memory_base());
+    if instruction.memory_index_scale() == 1
+        && let (Some(first), Some(second)) = (gpr(index_register), gpr(base_register))
+        && matches!(registers[first], Abstract::Constant(_))
+        && matches!(registers[second], Abstract::Index)
+    {
+        std::mem::swap(&mut index_register, &mut base_register);
+    }
+    let index = gpr(index_register)?;
+    if index_register.size() != 8 {
         return None;
     }
     let remap_address = match registers[index] {
@@ -1512,7 +1524,7 @@ fn row_address(
         Abstract::RemappedIndex(address) => Some(address),
         _ => return None,
     };
-    let base = match instruction.memory_base() {
+    let base = match base_register {
         Register::None => 0,
         register => match registers[gpr(register)?] {
             Abstract::Constant(value) if register.size() == 8 => value,
@@ -2349,6 +2361,36 @@ mod tests {
         ];
         block.instructions[0] = record(0x1008, &write);
         assert!(evaluate(&block, PeSwitchProfile::Bounds).is_none());
+    }
+
+    #[test]
+    fn a_byte_map_is_read_with_its_two_registers_in_either_order() {
+        let compare = decode_any(&record(0x1000, &[0x83, 0xf8, 0x17])).unwrap();
+        let mut registers = [Abstract::Unknown; 16];
+        registers[0] = Abstract::Index;
+        registers[5] = Abstract::Constant(0x180000000);
+        let selector = Selector::Register { index: 0, bits: 32 };
+        // movzx eax, byte ptr [rbp + rax + 0xcf1f58], then [rax + rbp + ...]
+        // and, with a scale of two, a byte that is no map's.
+        for (sib, found) in [(0x05, true), (0x28, true), (0x68, false)] {
+            let mut block = Block {
+                start: 0x1003,
+                instructions: vec![
+                    record(0x1003, &[0x0f, 0xb6, 0x84, sib, 0x58, 0x1f, 0xcf, 0]),
+                    // mov ecx, [rbp + rax*4 + 0xcf1f50]; add rcx, rbp; jmp rcx
+                    record(0x100b, &[0x8b, 0x8c, 0x85, 0x50, 0x1f, 0xcf, 0]),
+                    record(0x1012, &[0x48, 0x03, 0xcd]),
+                    record(0x1015, &[0xff, 0xe1]),
+                ],
+                successors: smallvec::smallvec![],
+            };
+            block.instructions.last_mut().unwrap().flow = "indirect_branch".into();
+            let profile = PeSwitchProfile::Bounds;
+            let read = evaluate_dispatch(&block, &compare, selector, 24, registers, profile, false);
+            let read = read.map(|read| (read.remap_address, read.table_address));
+            let expected = found.then_some((Some(0x180cf1f58), 0x180cf1f50));
+            assert_eq!(read, expected, "{sib:#x}");
+        }
     }
 
     #[test]

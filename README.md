@@ -1,3 +1,16 @@
+# zword, community build by DIV7NE
+
+An unofficial build of [sai2fast/zword](https://github.com/sai2fast/zword) 0.2.6 with fixes for large 64-bit Windows programs. It is not made or supported by the original author.
+
+- Finds switch tables that 0.2.6 misses. On a 62 MB MSVC DLL it went from 0 to 4,817 switches.
+- Finds references to global variables that have no starting value.
+- Finds more strings and searches constants much faster.
+- Shows shorter, easier to read pseudocode by default. `readable: false` gives the exact text.
+
+Tested on 64-bit Windows programs only. Includes work by SamHoque ([#134](https://github.com/sai2fast/zword/pull/134), [#140](https://github.com/sai2fast/zword/pull/140), [#143](https://github.com/sai2fast/zword/pull/143)) and bitranox ([#169](https://github.com/sai2fast/zword/pull/169)). Apache 2.0, like the original.
+
+---
+
 <p align="center">
   <img src="docs/assets/zword-banner.png" alt="Zword" width="560">
 </p>

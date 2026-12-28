@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Library function signatures: name the statically linked library code
 //! of a stripped binary from signatures built out of the libraries
 //! themselves.
@@ -35,7 +36,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::{
-    function_index::evidence,
+    function_index::{NameKind, evidence},
     image::Image,
     onecall::{Session, hex},
 };
@@ -369,10 +370,15 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     candidates.sort_unstable();
     candidates.dedup();
     let mut names: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut stubs: HashMap<u64, Vec<String>> = HashMap::new();
     let mut table: HashMap<u64, Vec<String>> = HashMap::new();
     for ordinal in 0..index.name_count() {
         let name = index.name(ordinal);
-        let list = names.entry(name.address).or_default();
+        // The CRT wraps imports in functions of one jump, which look like the
+        // linker's stubs. An ELF PLT entry is always the linker's.
+        let stub = name.kind == NameKind::ImportThunk && family == Some("coff");
+        let list = if stub { &mut stubs } else { &mut names };
+        let list = list.entry(name.address).or_default();
         if list.len() < 16 {
             list.push(name.name.to_owned());
         }
@@ -392,7 +398,7 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     let deadline = started + Duration::from_millis(time_limit_ms);
     let memory = ImageMemory(&image);
     let (mut rows, counts, finished) =
-        matcher::run(&matcher_index, &memory, &candidates, &names, || {
+        matcher::run(&matcher_index, &memory, &candidates, &names, &stubs, || {
             Instant::now() < deadline
         });
     // `names` was used to check references; the stored rows say which

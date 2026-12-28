@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! End-to-end checks of Game Boy Advance ROMs through the CLI and MCP.
 //!
 //! The ROMs are built from the sources in `tests/fixtures/gba`; expected
@@ -1360,7 +1361,7 @@ fn mcp_and_the_command_line_give_the_same_answers() {
         let ours = zword(&["decompile", id, &address, "--store", store]);
         let theirs = server.call(
             "decompile",
-            json!({"binary_id": id, "address": address, "budget_ms": 60000}),
+            json!({"binary_id": id, "address": address, "budget_ms": 60000, "readable": false}),
         );
         for field in ["status", "pseudocode", "undecided_calls"] {
             assert_eq!(theirs[field], ours[field], "{address} {field}: {theirs}");

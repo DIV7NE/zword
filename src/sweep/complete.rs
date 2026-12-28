@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Drive a native sweep to completion inside one process.
 //!
 //! A coordinator on the calling thread owns claims and receives candidates
@@ -20,10 +21,10 @@ use serde::Serialize;
 use super::export::{FreshText, StagedPseudocodeExport};
 use super::{
     CLAIM_CHUNK, CandidateContext, CandidateOutcome, Claim, ClaimReservation,
-    MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, StagedPacks,
-    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner,
-    finalize_progress, inline_draft_barriers, sweep_results, sync_directory,
-    sync_private_file_with, sync_staged_batches, sync_sweep_plan,
+    LARGE_PACK_GROUP_BATCHES, LARGE_SWEEP, MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES,
+    MAX_TRANSIENT_ATTEMPTS, StagedPacks, SweepInputFailed, SweepProgress, SweepResult,
+    SweepResultStatus, SweepRunner, finalize_progress, inline_draft_barriers, sweep_results,
+    sync_directory, sync_private_file_with, sync_staged_batches, sync_sweep_plan,
 };
 use crate::arm32::ArmMode;
 use crate::batch_pack::{
@@ -44,6 +45,8 @@ const PUBLISH_ATTEMPTS: u32 = 3;
 const MIN_CONSECUTIVE_TRANSIENT_ERRORS: usize = 8;
 /// One group being published and one group waiting for the publisher.
 const MAX_QUEUED_PUBLICATIONS: usize = 2;
+/// Groups in publication at once for a large sweep with many workers.
+const LARGE_QUEUED_PUBLICATIONS: usize = 4;
 /// Bytes of staged packs that rows waiting for a full publication group may
 /// hold. Past it the whole batches among them are published as a smaller
 /// group: a group is bounded by what it holds in memory, not only by its
@@ -56,6 +59,8 @@ const MAX_QUEUED_PUBLICATIONS: usize = 2;
 /// [`MAX_PENDING_STAGED_BYTES`] bounds what is finished and not yet handed
 /// to publication in every other case.
 const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
+/// The same for a large sweep ([`LARGE_SWEEP`]).
+const LARGE_GROUP_STAGED_BYTES: usize = 8 << 20;
 /// Bytes of staged packs that finished rows may hold, in the coordinator's
 /// inbox and waiting for their group together, before the run stops claiming
 /// candidates. Workers then finish what is claimed and wait for publication
@@ -64,6 +69,8 @@ const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
 /// of them, each of unbounded size). A private bulk export is exempt: it
 /// publishes nothing until every row is ready.
 const MAX_PENDING_STAGED_BYTES: usize = 16 << 20;
+/// The same for a large sweep ([`LARGE_SWEEP`]).
+const LARGE_PENDING_STAGED_BYTES: usize = 64 << 20;
 /// Abandoned analyses that may still be running while replacement workers
 /// are started, when the pool itself is smaller than this.
 const MIN_ABANDONED_ANALYSES: usize = 4;
@@ -354,20 +361,28 @@ thread_local! {
     static WORKER_LINGER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
-fn pending_staged_bytes() -> usize {
+fn pending_staged_bytes(large: bool) -> usize {
     #[cfg(test)]
     if let Some(bound) = PENDING_STAGED_BYTES.with(std::cell::Cell::get) {
         return bound;
     }
-    MAX_PENDING_STAGED_BYTES
+    if large {
+        LARGE_PENDING_STAGED_BYTES
+    } else {
+        MAX_PENDING_STAGED_BYTES
+    }
 }
 
-fn group_staged_bytes() -> usize {
+fn group_staged_bytes(large: bool) -> usize {
     #[cfg(test)]
     if let Some(bound) = GROUP_STAGED_BYTES.with(std::cell::Cell::get) {
         return bound;
     }
-    MAX_GROUP_STAGED_BYTES
+    if large {
+        LARGE_GROUP_STAGED_BYTES
+    } else {
+        MAX_GROUP_STAGED_BYTES
+    }
 }
 
 fn private_pack_pair(row: &SweepResult, packs: &StagedPacks) -> bool {
@@ -845,12 +860,14 @@ struct PublicationPipeline<'scope, 'run> {
     receipts: mpsc::Receiver<Result<PublishedRows>>,
     writer: thread::ScopedJoinHandle<'scope, Option<StagedPseudocodeExport>>,
     queued: usize,
+    /// Groups that may be in publication at once.
+    credits: usize,
     pending: BTreeSet<usize>,
 }
 
 impl PublicationPipeline<'_, '_> {
     fn ready(&self) -> bool {
-        self.queued < MAX_QUEUED_PUBLICATIONS
+        self.queued < self.credits
     }
 }
 
@@ -1161,6 +1178,7 @@ impl SweepRunner {
         // Bytes of the packs staged in `ready`.
         let mut ready_bytes = 0_usize;
         let use_pipeline = scope.is_some();
+        let large = self.is_large();
         // Retained publication requires a complete roster. Keep ordinary
         // publication for every prefix.
         let bulk_group_rows = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
@@ -1308,10 +1326,10 @@ impl SweepRunner {
                 } else if !nothing_left
                     && now >= next_claim
                     && (!use_pipeline
-                        || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                        || ready.len() < self.group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
-                            < pending_staged_bytes())
+                            < pending_staged_bytes(large))
                     && let want @ 1.. = wanted(&pool, in_flight.len() + backlog.len())
                 {
                     let want = want
@@ -1377,17 +1395,17 @@ impl SweepRunner {
                     && options.max_candidates.is_none()
                     && (ready.len() >= bulk_group_rows
                         || ready.len() >= MAX_SWEEP_SLICE_CANDIDATES
-                            && ready_bytes >= group_staged_bytes())
+                            && ready_bytes >= group_staged_bytes(large))
                 {
                     feed = feed.max(PUBLICATION_FEED);
                 }
                 // As claims are, the candidates handed out are bounded by the
                 // rows and packs waiting for publication.
                 let publication_open = (!use_pipeline
-                    || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                    || ready.len() < self.group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
-                            < pending_staged_bytes());
+                            < pending_staged_bytes(large));
                 let mut fed = false;
                 while publication_open
                     && in_flight.len() < feed
@@ -1461,7 +1479,7 @@ impl SweepRunner {
             // several batches. Bounded runs group at most two batches.
             // Claim and result files keep the existing concurrent protocol.
             let group_batches = if options.max_candidates.is_none() {
-                MAX_PACK_GROUP_BATCHES
+                self.group_batches()
             } else {
                 2
             };
@@ -1559,7 +1577,7 @@ impl SweepRunner {
                             || last_flush.elapsed() >= options.progress_interval)
                 {
                     container_rows.min(ready.len())
-                } else if ready_bytes >= group_staged_bytes()
+                } else if ready_bytes >= group_staged_bytes(large)
                     && ready.len() >= MAX_SWEEP_SLICE_CANDIDATES
                 {
                     // The rows waiting for their group hold enough staged
@@ -1800,6 +1818,20 @@ impl SweepRunner {
         Ok(report)
     }
 
+    fn is_large(&self) -> bool {
+        self.addresses.len() >= LARGE_SWEEP
+    }
+
+    /// Result batches one publication of a full run shares a pack and a
+    /// barrier between.
+    fn group_batches(&self) -> usize {
+        if self.is_large() {
+            LARGE_PACK_GROUP_BATCHES
+        } else {
+            MAX_PACK_GROUP_BATCHES
+        }
+    }
+
     fn start_publisher<'scope, 'run: 'scope>(
         &'run self,
         scope: &'scope thread::Scope<'scope, 'run>,
@@ -1811,19 +1843,19 @@ impl SweepRunner {
     ) -> Result<PublicationPipeline<'scope, 'run>> {
         // Each preparer can wait for its pack's durability while the other
         // assembles the next group. Limit this to larger worker pools.
-        let preparers = if workers >= 4 { 2 } else { 1 };
+        let (preparers, credits) = match workers {
+            0..4 => (1, MAX_QUEUED_PUBLICATIONS),
+            8.. if self.is_large() => (LARGE_QUEUED_PUBLICATIONS, LARGE_QUEUED_PUBLICATIONS),
+            _ => (2, MAX_QUEUED_PUBLICATIONS),
+        };
         let mut submit = Vec::with_capacity(preparers);
         let mut staged = Vec::with_capacity(preparers);
         let (done, receipts) = mpsc::channel();
-        // The coordinator still owns just two publication credits across
+        // The coordinator still owns just publication credits across
         // all lanes. Separate receivers make a missing early completion
         // observable even when a later preparer is still alive.
         for lane in 0..preparers {
-            let input_capacity = if preparers == 1 {
-                MAX_QUEUED_PUBLICATIONS
-            } else {
-                1
-            };
+            let input_capacity = if preparers == 1 { credits } else { 1 };
             let (sender, groups) = mpsc::sync_channel::<PublicationGroup<'run>>(input_capacity);
             let (prepared, receiver) = mpsc::sync_channel(1);
             let (prep_results, prep_pool) = (results.to_owned(), Arc::clone(pool));
@@ -1918,6 +1950,7 @@ impl SweepRunner {
             receipts,
             writer,
             queued: 0,
+            credits,
             pending: BTreeSet::new(),
         })
     }

@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -7366,13 +7367,13 @@ mod callee_log {
         let answers = image.literals.get_or_insert_with(Default::default);
         let mut sketch = Sketch::new();
         let mut values = Vec::new();
-        // Thirty failed retries leave 392 bytes. After the next first read
-        // the retry gets only 135 bytes. The final constant stays unexamined.
-        for i in 1..=32 {
+        // 240 failed retries leave 3136 bytes. After the next first read
+        // the retry gets only 2879 bytes. The final constant stays unexamined.
+        for i in 1..=242 {
             let address = i * 0x2000;
             values.push(sketch.k(u128::from(address), 64));
-            if i <= 31 {
-                for max in [256, if i == 31 { 135 } else { 4098 }] {
+            if i <= 241 {
+                for max in [256, if i == 241 { 2879 } else { 4098 }] {
                     answers.windows.insert(
                         (address, true, max),
                         Bytes(StringWindow {
@@ -7389,7 +7390,7 @@ mod callee_log {
         let function = sketch.finish();
         let recording = Recording::for_graph(&image, selected, &graph);
         let fresh = literals::resolve_with(&function, &recording, true);
-        assert_eq!(fresh.stats.examined, 31);
+        assert_eq!(fresh.stats.examined, 241);
         assert_eq!(fresh.stats.bytes_read, literals::MAX_BYTES as u32 + 1);
         assert!(fresh.stats.limited);
         let raw = image.encode(ENTRY)?;
@@ -7407,7 +7408,8 @@ mod callee_log {
         assert_eq!(unlayered.into_log().encode(ENTRY)?, raw);
         let mut log = recording.into_log();
         let mut bytes = log.encode(ENTRY)?;
-        let omitted = 30 * (4098 + 2 + 1);
+        // The last retry is longer than the first read, so it is omitted too.
+        let omitted = 240 * (4098 + 2 + 1) + (2879 + 2 + 1);
         assert_eq!(bytes.len() + omitted, raw.len());
         assert_eq!(&bytes[..2], &[11, 0]);
         assert!(!other_version(&bytes));
@@ -7494,7 +7496,7 @@ mod callee_log {
 
         const ENTRY: u64 = 0x1000;
         const STEP: u64 = 0x2000;
-        const TARGET: u64 = 32 * STEP;
+        const TARGET: u64 = 243 * STEP;
         struct Image<'a> {
             left: usize,
             tail: &'a [u8],
@@ -7507,13 +7509,15 @@ mod callee_log {
         }
         impl LiteralSource for Image<'_> {
             fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
-                // 29 full failed probes and a 3000-byte retry leave 1490.
+                // 239 full failed probes and retries of 3000 and 2486 bytes
+                // leave 1490.
                 // The next probe costs 257 + the shorter retry + 1.
                 let bytes = match address / STEP {
-                    1..=29 => vec![0; max],
-                    30 => vec![0; max.min(3000)],
-                    31 => vec![0; max.min(1490 - 258 - self.left)],
-                    32 => {
+                    1..=239 => vec![0; max],
+                    240 => vec![0; max.min(3000)],
+                    241 => vec![0; max.min(2486)],
+                    242 => vec![0; max.min(1490 - 258 - self.left)],
+                    243 => {
                         self.requests.borrow_mut().push(max);
                         self.tail[..max.min(self.tail.len())].to_vec()
                     }
@@ -7536,7 +7540,7 @@ mod callee_log {
         graph.format = "pe".to_owned();
         let selected = profile::for_graph(profile::current(), &graph);
         let mut sketch = Sketch::new();
-        let values: Vec<_> = (1_u64..=33)
+        let values: Vec<_> = (1_u64..=244)
             .map(|i| sketch.k(u128::from(i * STEP), 64))
             .collect();
         sketch.returns(0, &values);
@@ -7568,9 +7572,9 @@ mod callee_log {
                 let fresh = resolve(&recording);
                 assert_eq!(image.requests.borrow().as_slice(), requests);
                 assert_eq!(fresh.stats.bytes_read as usize, literals::MAX_BYTES);
-                assert_eq!(fresh.stats.examined, 32);
+                assert_eq!(fresh.stats.examined, 243);
                 assert!(fresh.stats.limited);
-                let shown = fresh.get(values[31]).unwrap();
+                let shown = fresh.get(values[242]).unwrap();
                 if left == 258 + tail.len() {
                     assert_eq!(shown.shape, Shape::String);
                     assert_eq!(shown.text.contains("L\""), tail == wide.as_slice());
@@ -7591,7 +7595,7 @@ mod callee_log {
                 );
                 // Repeating 256 charges twice but occupies just one key.
                 let count = if matches!(left, 257 | 514) { 1 } else { 2 };
-                assert_eq!(windows.len(), 2 * 31 + count);
+                assert_eq!(windows.len(), 2 * 242 + count);
                 for &max in requests {
                     let answer = &windows[&(TARGET, layered, max as u16)];
                     assert!(
@@ -7601,7 +7605,7 @@ mod callee_log {
                 let repeated = Recording::for_graph(&replay, active, &graph);
                 let second = resolve(&repeated);
                 assert_eq!(second.stats, fresh.stats);
-                assert_eq!(second.get(values[31]), Some(shown));
+                assert_eq!(second.get(values[242]), Some(shown));
                 assert_eq!(repeated.into_log().encode(ENTRY)?, bytes);
             }
         }

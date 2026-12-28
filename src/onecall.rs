@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! One-call agent tools: each answers from a file path or a binary ID alone,
 //! on a cold store, and prepares what it needs inside the call.
 //!
@@ -3770,6 +3771,15 @@ pub fn function_at(session: &Session<'_>, address: u64) -> Result<Value> {
                 .collect();
             if aliases.len() > 1 {
                 row["names"] = json!(aliases);
+            }
+            // The part's own unwind record names the function it was split
+            // from, so the image is opened for a part only.
+            if function.has_evidence(function_index::evidence::FRAGMENT)
+                && let Ok((snapshot, image)) = session.image()?
+                && let Some(primary) =
+                    quick_refs::pe_chained_primary(snapshot, image, &index, &function)
+            {
+                row["fragment_of"] = fragment_json(&index, &primary, "pe_chained_unwind");
             }
             result["match"] = json!(if interior { "body" } else { "entry" });
             result["offset_in_function"] = json!(address - function.address);
@@ -11535,6 +11545,20 @@ mod tests {
         // The brief answer keeps why the address moved.
         let brief = shaped(Tool::Decompile, Detail::Brief, inside.clone(), false);
         assert_eq!(brief["unwind_fragment"], inside["unwind_fragment"]);
+        // function_at names both the part and the function.
+        for address in [0x1_4000_1006, 0x1_4000_1008] {
+            let found = answered(&session(), |session| function_at(session, address));
+            assert_eq!(found["function"]["address"], "0x140001006", "{found}");
+            let brief = shaped(Tool::FunctionAt, Detail::Brief, found.clone(), false);
+            for answer in [&found, &brief] {
+                let parent = &answer["function"]["fragment_of"];
+                assert_eq!(parent["address"], "0x140001000", "{answer}");
+                assert_eq!(parent["basis"], "pe_chained_unwind", "{answer}");
+            }
+        }
+        let found = answered(&session(), |session| function_at(session, 0x1_4000_1002));
+        assert_eq!(found["function"]["address"], "0x140001000", "{found}");
+        assert!(found["function"].get("fragment_of").is_none(), "{found}");
         // The fragment's start is its own entry: it is decompiled alone.
         let start = decompiled(0x1_4000_1006);
         assert_eq!(start["address"], "0x140001006", "{start}");

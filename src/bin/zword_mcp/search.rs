@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Requests of the code search tools (search_bytes, search_instructions,
 //! search_constants). The tools themselves are methods of the server.
 
@@ -98,8 +99,9 @@ pub(super) struct SearchInstructionsRequest {
     /// call/branch target or a call/jump through that import slot. Example:
     /// "mov ecx, imm; call ->CreateFileW".
     pub pattern: String,
-    /// auto (default: stored function graphs of the binary's sweep when one
-    /// exists, else a linear decode), functions (sweep graphs only), linear.
+    /// auto (default: a linear decode, or the stored function graphs of the
+    /// binary's sweep where its code has no addresses), functions (sweep
+    /// graphs only), linear.
     pub source: Option<String>,
     /// Linear source only: decode just this executable section.
     pub section: Option<String>,

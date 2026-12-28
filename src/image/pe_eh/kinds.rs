@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! PE x64 exception owners by handler kind.
 //!
 //! The index keeps one small row per owner and one identification per
@@ -43,8 +44,9 @@ use super::{
 };
 use crate::{
     image::{
-        BoundedObjectRead, Image, ImageInput, MAX_PE_LOADER_WRITES, Segment, mapped_file_offset,
-        pe_loader_write_ranges, ranges_overlap, verify_pe_x64_owner_layout,
+        BoundedObjectRead, Image, ImageInput, MAX_ANY_SIZE_LOADER_WRITES, MAX_PE_LOADER_WRITES,
+        Segment, mapped_file_offset, pe_loader_write_ranges, ranges_overlap,
+        verify_pe_x64_owner_layout,
     },
     pe_metadata::{PeExport, PeImportIndex, PeImportTable, PeString},
 };
@@ -58,11 +60,6 @@ const MAX_CHAIN: usize = 32;
 /// and so at most this many handlers; real images have tens. The owners of
 /// a handler past the limit say so and stay partial.
 const MAX_HANDLERS: usize = 64 * 1024;
-/// Loader writes (base relocations, import slots) the index of a directory
-/// of any size merges. A relocation entry is two bytes of a directory that
-/// is read in one piece of at most 8 MiB, so no readable directory has more
-/// than about 4.2 million; a write is 16 bytes until merged.
-const MAX_ANY_SIZE_LOADER_WRITES: usize = 8 << 20;
 /// The index of a directory of any size reads unwind records through file
 /// windows of this size, so its reads grow with the bytes of the image that
 /// hold unwind records and not with the number of rows.
@@ -152,6 +149,9 @@ struct Proof {
     /// The stack-cookie routines a handler identified by its code reaches
     /// (`handler_kind::CookieRoutines`); `None` for every other proof.
     cookie_routines: Option<handler_kind::CookieRoutines>,
+    /// Why a reader without [`UnwindRule::cookie_loops`] does not identify
+    /// the handler.
+    earlier: Option<String>,
 }
 
 enum OwnerState {
@@ -694,17 +694,18 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             exports: &exports,
             module: module.as_ref(),
         };
-        let reason = match handler_kind::identify(rva, &lookup) {
-            Ok(found) => {
-                return Ok(Proof {
-                    kind: found.kind,
-                    cookie: found.cookie,
-                    slot: found.name.as_ref().and_then(|name| name.slot_address),
-                    provenance: found.provenance,
-                    witnesses: found.witnesses,
-                    cookie_routines: found.cookie_routines,
-                });
-            }
+        let proof = |found: handler_kind::Identified, earlier: Option<String>| Proof {
+            kind: found.kind,
+            cookie: found.cookie,
+            slot: found.name.as_ref().and_then(|name| name.slot_address),
+            provenance: found.provenance,
+            witnesses: found.witnesses,
+            // They name callees in saved pseudocode, which stays as it is.
+            cookie_routines: found.cookie_routines.filter(|_| earlier.is_none()),
+            earlier,
+        };
+        let reason = match handler_kind::identify(rva, &lookup, false) {
+            Ok(found) => return Ok(proof(found, None)),
             Err(reason) => reason,
         };
         // The earlier readers' template proofs, on the same immutable code.
@@ -731,6 +732,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: proof.slot,
                 witnesses: proof.witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(witnesses) = gs_check::prove_no_continuation(
@@ -749,6 +751,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(witnesses) = c_scope_dispatcher::prove_c_scope_handler(
@@ -782,6 +785,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(local) = fh4_handler::prove(
@@ -818,9 +822,14 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses: local.witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
-        Err(unidentified(&reason))
+        let reason = unidentified(&reason);
+        match handler_kind::identify(rva, &lookup, true) {
+            Ok(found) => Ok(proof(found, Some(reason))),
+            Err(_) => Err(reason),
+        }
     };
 
     let data_end_of = |unwind: u64| {
@@ -1011,6 +1020,8 @@ pub(super) fn owner_table(
     index: &KindIndex,
     entry: u64,
     prove_rethrows: bool,
+    cookie_loops: bool,
+    fh3_catches: bool,
 ) -> Result<OwnerEvidence, String> {
     let Some(rva) = entry
         .checked_sub(index.base)
@@ -1055,7 +1066,14 @@ pub(super) fn owner_table(
     } else {
         covering
     };
-    let decoded = decode_owner(image, index, owner, prove_rethrows);
+    let decoded = decode_owner(
+        image,
+        index,
+        owner,
+        prove_rethrows,
+        cookie_loops,
+        fh3_catches,
+    );
     if whole {
         return decoded;
     }
@@ -1276,13 +1294,19 @@ fn decode_owner(
     index: &KindIndex,
     owner: &Owner,
     prove_rethrows: bool,
+    cookie_loops: bool,
+    fh3_catches: bool,
 ) -> Result<OwnerEvidence, String> {
     let (language_rva, proof) = match owner.state {
         OwnerState::Error(reason) => return Err(index.reasons[reason as usize].to_owned()),
         OwnerState::Fragment => return Ok(OwnerEvidence::Absent),
         OwnerState::Handler(slot) => {
             let (rva, proof) = &index.handlers[slot as usize];
-            (*rva, proof.as_ref().map_err(String::clone)?)
+            let proof = proof.as_ref().map_err(String::clone)?;
+            if let Some(reason) = proof.earlier.as_ref().filter(|_| !cookie_loops) {
+                return Err(reason.clone());
+            }
+            (*rva, proof)
         }
     };
     let provenance = format!("0x{:x} is {}", index.base + language_rva, proof.provenance);
@@ -1440,6 +1464,17 @@ fn decode_owner(
             if proof.cookie == CookieRecord::AfterWord {
                 witnesses.push(cookie_record(table_rva + 4)?);
             }
+            let read_code = |rva: u64, size: u64| reader.original_code(rva, size);
+            let runtime_row = |rva: u64| -> Option<(u64, u64, [u8; 12])> {
+                let position = index
+                    .owners
+                    .binary_search_by_key(&u32::try_from(rva).ok()?, |owner| owner.start)
+                    .ok()?;
+                let row = u64::from(index.owners[position].row) * 12;
+                let offset = index.runtime_offset + row;
+                let bytes = file.read_bytes_at(offset, 12).ok()?;
+                Some((index.directory.start + row, offset, bytes.try_into().ok()?))
+            };
             // The single catch-all shape whose continuation is proven.
             let narrow = (proof.cookie == CookieRecord::None && flags & EXCEPTION_HANDLER != 0)
                 .then(|| {
@@ -1448,19 +1483,8 @@ fn decode_owner(
                         base,
                         start..end,
                         read_table,
-                        |rva, size| reader.original_code(rva, size),
-                        |rva| {
-                            let position = index
-                                .owners
-                                .binary_search_by_key(&u32::try_from(rva).ok()?, |owner| {
-                                    owner.start
-                                })
-                                .ok()?;
-                            let row = u64::from(index.owners[position].row) * 12;
-                            let offset = index.runtime_offset + row;
-                            let bytes = file.read_bytes_at(offset, 12).ok()?;
-                            Some((index.directory.start + row, offset, bytes.try_into().ok()?))
-                        },
+                        read_code,
+                        runtime_row,
                     )
                     .ok()
                 })
@@ -1471,6 +1495,21 @@ fn decode_owner(
                 witnesses.extend(supporting);
                 parsed.continuations_decoded = true;
                 parsed.witnesses.clear();
+            } else if fh3_catches
+                && flags & EXCEPTION_HANDLER != 0
+                && let Some((continuations, supporting)) = fh3::parse_catches(
+                    table_rva,
+                    base,
+                    start..end,
+                    read_table,
+                    read_code,
+                    runtime_row,
+                )
+                && witnesses.len() + parsed.witnesses.len() + supporting.len() <= MAX_OWNER_TARGETS
+            {
+                targets = continuations;
+                parsed.witnesses.extend(supporting);
+                parsed.continuations_decoded = true;
             }
             limit(
                 witnesses.len() + parsed.witnesses.len(),
@@ -1702,7 +1741,7 @@ mod measure {
                 continue;
             }
             let entry = index.base + u64::from(owner.start);
-            let answer = match owner_table(&image, &index, entry, prove_rethrows) {
+            let answer = match owner_table(&image, &index, entry, prove_rethrows, true, true) {
                 Ok(OwnerEvidence::Absent) => "absent".to_owned(),
                 Ok(OwnerEvidence::Note(_)) => "fragment: note, no continuation".to_owned(),
                 Ok(OwnerEvidence::Table { .. }) => "table".to_owned(),
@@ -1734,7 +1773,7 @@ mod measure {
                 continue;
             }
             let entry = index.base + u64::from(owner.start);
-            let mut row = match owner_table(&image, &index, entry, prove_rethrows) {
+            let mut row = match owner_table(&image, &index, entry, prove_rethrows, true, true) {
                 Ok(OwnerEvidence::Absent) => unreachable!("an owner with a handler"),
                 Ok(OwnerEvidence::Table { table, .. }) => {
                     let fh4 = table.fh4.as_ref();

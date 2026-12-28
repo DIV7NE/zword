@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Code and data search: byte patterns with wildcards and nibble masks,
 //! instruction sequences with operand constraints, and constants (immediates,
 //! addresses and values code builds, data words, and a table of well-known
@@ -120,7 +121,8 @@ impl Scope {
 /// Where instruction hits come from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CodeSource {
-    /// Stored function graphs of a sweep when one exists, else linear.
+    /// Linear, or the stored function graphs of a sweep where the image
+    /// gives its code no addresses to decode at.
     #[default]
     Auto,
     /// Stored function graphs only.
@@ -1026,11 +1028,14 @@ fn code_deadline(session: &Session<'_>, chosen: Option<&Chosen>) -> Option<Insta
     }
 }
 
+/// `decodable`: the image has code a linear decode can read. Its search
+/// index answers in one lookup what takes reading every graph of a sweep.
 fn choose_source(
     session: &Session<'_>,
     source: CodeSource,
+    decodable: bool,
 ) -> Result<std::result::Result<Chosen, String>> {
-    if source == CodeSource::Linear {
+    if source == CodeSource::Linear || source == CodeSource::Auto && decodable {
         return Ok(Ok(Chosen::Linear));
     }
     let best = crate::catalog::best_native_sweep(session.root, session.binary_id)?;
@@ -1220,7 +1225,8 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
         }
         pattern.resolve(&|name| resolve_name(index, name));
     }
-    let chosen = match choose_source(session, search.source)? {
+    let ranges = code_ranges(layout, search.section.as_deref(), input.size)?;
+    let chosen = match choose_source(session, search.source, !ranges.is_empty())? {
         Ok(chosen) => chosen,
         Err(message) => {
             let mut reply = unsupported(session, "search_instructions", message);
@@ -1231,7 +1237,6 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
     if matches!(chosen, Chosen::Graphs { .. }) && search.section.is_some() {
         bail!("section applies to source linear; pass source linear with section");
     }
-    let ranges = code_ranges(layout, search.section.as_deref(), input.size)?;
     if matches!(chosen, Chosen::Linear) && ranges.is_empty() && unplaced_code(layout) {
         return Ok(unsupported(
             session,
@@ -1632,8 +1637,13 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
         Ok(functions) => functions,
         Err(reply) => return Ok(reply),
     };
+    let code = if search_code {
+        code_ranges(layout, None, input.size)?
+    } else {
+        Vec::new()
+    };
     let chosen = if search_code {
-        match choose_source(session, search.source)? {
+        match choose_source(session, search.source, !code.is_empty())? {
             Ok(chosen) => Some(chosen),
             Err(message) => {
                 let mut reply = unsupported(session, "search_constants", message);
@@ -1643,11 +1653,6 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
         }
     } else {
         None
-    };
-    let code = if search_code {
-        code_ranges(layout, None, input.size)?
-    } else {
-        Vec::new()
     };
     if matches!(chosen, Some(Chosen::Linear)) && code.is_empty() && unplaced_code(layout) {
         partial.push("code_unsupported");

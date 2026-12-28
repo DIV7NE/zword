@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! PE x64 exception handlers and continuations backed by original image data.
 
 use std::{
@@ -59,6 +60,10 @@ pub(crate) const LEGACY_DIRECTORY_ROWS: u64 = 32_000;
 /// The rules a by-kind index is built under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnwindRule {
+    /// A stack-cookie helper with loops is followed
+    /// (`handler_kind::identify`; `AnalysisProfile::Current`). The index
+    /// holds the answer of both kinds of reader.
+    pub cookie_loops: bool,
     /// Unwind records are also read from read-only code
     /// (`kinds::Reader::unwind_data`; sweep v124 and later).
     pub in_code: bool,
@@ -66,13 +71,19 @@ pub(crate) struct UnwindRule {
     /// [`MAX_DIRECTORY_ROWS`] (sweep v129, and one-function commands on an
     /// image with more than [`LEGACY_DIRECTORY_ROWS`] rows).
     pub any_size: bool,
+    /// FH3 catches of every type are read for their continuations
+    /// (`fh3::parse_catches`; `AnalysisProfile::Current`), not only the one
+    /// catch-all shape of `fh3::parse_scope`.
+    pub fh3_catches: bool,
 }
 
 impl UnwindRule {
     /// The rule of sweep v129.
     pub(crate) const ANY_SIZE: Self = Self {
+        cookie_loops: false,
         in_code: true,
         any_size: true,
+        fh3_catches: false,
     };
 }
 
@@ -81,8 +92,10 @@ impl UnwindRule {
 impl From<bool> for UnwindRule {
     fn from(in_code: bool) -> Self {
         Self {
+            cookie_loops: false,
             in_code,
             any_size: false,
+            fh3_catches: false,
         }
     }
 }
@@ -163,7 +176,7 @@ pub(crate) struct ScopeTable {
     /// Boxed, like `fh3`: the earlier reader keeps one table-sized slot per
     /// owner of the image, and most owners have neither.
     pub fh4: Option<Box<fh4::Fh4Data>>,
-    /// FH3 callbacks whose catch continuations are not decoded.
+    /// The callbacks an FH3 FuncInfo names.
     pub fh3: Option<Box<Fh3Data>>,
 }
 
@@ -181,7 +194,14 @@ pub(super) fn scope_table_by_kind_with_rethrows(
         return Ok(OwnerEvidence::Absent);
     }
     match kind_index(image, rule) {
-        Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows),
+        Ok(index) => kinds::owner_table(
+            image,
+            index,
+            entry,
+            prove_rethrows,
+            rule.cookie_loops,
+            rule.fh3_catches,
+        ),
         Err(reason) => Err(format!(
             "the exception directory is not indexed ({reason}), so this function's language handler, if it has one, is not read"
         )),
@@ -210,8 +230,10 @@ pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
         return Vec::new();
     }
     let rule = UnwindRule {
+        cookie_loops: false,
         in_code: true,
         any_size: image.pe_x64_large_exception_directory(),
+        fh3_catches: false,
     };
     kind_index(image, rule)
         .as_ref()

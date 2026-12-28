@@ -1,3 +1,4 @@
+<!-- Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md. -->
 # Agent workflow for zword MCP
 
 Zword exposes structured MCP tools over stdio or loopback Streamable HTTP. Tool responses are bounded. Retain every returned content ID and use pinned IDs when paging so concurrent analysis cannot change the result being read.
@@ -454,7 +455,7 @@ When: Pseudocode by name, address, PE export or entry. Add `instruction_limit` f
 
 Detail: Decompile a native function by name or address from path or binary_id. Use export for an exact local executable PE export or entry true for the executable header entry. Both skip whole-image discovery. Pseudocode and boundaries are inferred. Unknown call operands use (?) and heuristic operands carry a call-local inference marker. Check graph.status and decompilation statuses. `instruction_limit` adds `instruction_evidence`. Add `instruction_address` for a sequential window around a known site and `instruction_before` for earlier setup within the same row limit. Use rows with `observed: true` as original-file evidence. `compact_evidence` adds pseudocode line sources. Save `binary_id`, `address` and `decompilation.artifact_id` for `read_decompilation`. An import-only name returns `not_found` with the next tool. Supports x86-64, i386, AArch64 and ARM32 ELF/PE/thin Mach-O, Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32 and PS2 R5900 ELF32 EABI64.
 
-Arguments: `address`, `annotations`, `assume_entry`, `binary_id`, `budget_ms`, `classes`, `compact_evidence`, `detail`, `entry`, `export`, `image`, `immediates`, `instruction_address`, `instruction_before`, `instruction_limit`, `max_bytes`, `max_reply_bytes`, `name`, `offset`, `path`, `pdb`, `types`, `with_evidence`.
+Arguments: `address`, `annotations`, `assume_entry`, `binary_id`, `budget_ms`, `classes`, `compact_evidence`, `detail`, `entry`, `export`, `image`, `immediates`, `instruction_address`, `instruction_before`, `instruction_limit`, `max_bytes`, `max_reply_bytes`, `name`, `offset`, `path`, `pdb`, `readable`, `types`, `with_evidence`.
 
 #### `read_decompilation`
 
@@ -516,7 +517,7 @@ Arguments: `annotations`, `binary_id`, `budget_ms`, `build_functions`, `classes`
 
 When: Find instruction patterns (x86-64, i386, AArch64), for example "call ->CreateFileW" or "mov r64, mem:base=rcx". Paged with cursor.
 
-Detail: Find instruction sequences by mnemonic and operand constraints (x86-64, i386, AArch64; other architectures return unsupported), from path or binary_id. Start broad with a mnemonic or value, then narrow after observing hits; guessed displacements or registers can miss the target. Use reg=<name> for an exact register (for example reg=r8); bare x86 r8 means the 8-bit register class. Example patterns: "sub rsp, imm; mov r64, mem:base=rcx", "bl ->malloc", "call ->CreateFileW". Hits come from the stored function graphs of a sweep when one exists (reached function_graph, reached_in its entry) or from a linear decode of executable sections (reached linear_scan; may include data decoded as code). Rows: address, bytes, text (or instructions for a sequence), function. Paged with cursor/next_cursor; total or total_at_least; partial says why (time_budget, sweep_incomplete, ...).
+Detail: Find instruction sequences by mnemonic and operand constraints (x86-64, i386, AArch64; other architectures return unsupported), from path or binary_id. Start broad with a mnemonic or value, then narrow after observing hits; guessed displacements or registers can miss the target. Use reg=<name> for an exact register (for example reg=r8); bare x86 r8 means the 8-bit register class. Example patterns: "sub rsp, imm; mov r64, mem:base=rcx", "bl ->malloc", "call ->CreateFileW". Hits come from a linear decode of executable sections (reached linear_scan; may include data decoded as code) or, with source functions, from stored sweep graphs (reached function_graph, reached_in its entry). Rows: address, bytes, text (or instructions for a sequence), function. Paged with cursor/next_cursor; total or total_at_least; partial says why (time_budget, sweep_incomplete, ...).
 
 Arguments: `annotations`, `binary_id`, `budget_ms`, `build_functions`, `classes`, `cursor`, `detail`, `image`, `index`, `limit`, `path`, `pattern`, `section`, `source`.
 

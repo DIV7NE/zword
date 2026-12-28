@@ -1,3 +1,4 @@
+<!-- Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md. -->
 # Zword MCP tools by job
 
 The server's own text is authoritative: `discover_tools {"name":"<tool>"}` returns any tool's full description and argument schema. On the compact catalog, tools marked *invoke* are called through `invoke_tool {"name":"<tool>","arguments":{…}}`, or `invoke_read_tool` when discovery reports `readOnlyHint` true.
@@ -9,6 +10,7 @@ The server's own text is authoritative: `discover_tools {"name":"<tool>"}` retur
 - `budget_ms`: how long the call may spend building indexes (default 2000, at most 600000). When it runs out the answer is `status: "preparing"`.
 - `detail`: `brief` (default) or `full`, on `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees` and `find_string`. Other tools always answer in full.
 - `annotations: false`, `classes: false`, `types: false`: the answer without saved names, C++ class facts or applied types.
+- `readable: false`, on `decompile`: the exact stored text. By default the text is shortened for reading (float arithmetic as C, class names for vtables, named stack slots).
 
 ## Find code
 

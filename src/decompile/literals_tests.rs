@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Constant addresses printed as strings and data names (`literals`).
 //!
 //! The image fixtures are real machine code (Mach-O arm64 `adrp`+`add`,
@@ -523,27 +524,29 @@ fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
             code.extend((i * 0x2000).to_le_bytes());
         }
         code.push(0xc3);
-        let mut graph = crate::analysis::test_x64_graph(&code, 0x1000, 0x1000);
+        let mut graph = crate::analysis::test_x64_graph_of(&code, 0x1000, 0x1000, 256);
         graph.format = "pe".to_owned();
         graph
     };
-    let last = body(32);
-    let graph = body(33);
+    let last = body(243);
+    let graph = body(244);
 
     // Each failed wide probe costs 257 plus the retry length plus one.
-    // After 29 full retries and one of 3000 bytes, 1490 bytes remain.
-    // The 31st leaves exactly 'left' for the string at 0x40000.
+    // After 239 full retries, one of 3000 and one of 2486 bytes, 1490
+    // bytes remain.
+    // The 242nd leaves exactly 'left' for the last string.
     for left in [256, 255, 257, 514, 515, 0, 1, 258, 392] {
-        let sections = (1_u64..=32)
+        let sections = (1_u64..=243)
             .map(|i| {
                 let len = match i {
-                    1..=29 => 4098,
-                    30 => 3000,
-                    31 => 1490 - 257 - 1 - left,
+                    1..=239 => 4098,
+                    240 => 3000,
+                    241 => 2486,
+                    242 => 1490 - 257 - 1 - left,
                     _ => 257,
                 };
                 let mut bytes = vec![0; len + 2];
-                if i == 32 {
+                if i == 243 {
                     bytes[2..258].fill(b'x');
                 }
                 Section {
@@ -563,9 +566,9 @@ fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
         let stats = output.emitted.as_ref().unwrap().calls.constants.stats;
         // Only 257 + 258 pays for both probes through the terminator.
         if left == 0 {
-            assert_eq!(stats.examined, 31);
+            assert_eq!(stats.examined, 242);
         } else {
-            assert_eq!(stats.examined, 32, "{left}");
+            assert_eq!(stats.examined, 243, "{left}");
         }
         assert_eq!(stats.bytes_read as usize, MAX_BYTES, "{left}");
         assert!(stats.limited, "{left}");
@@ -648,6 +651,38 @@ fn utf16_strings_are_read_where_the_section_says_so() {
         ..wide
     };
     assert_eq!(string_literal(&narrow, 0x1000), None);
+}
+
+#[test]
+fn pe_strings_may_follow_other_data() {
+    let wide = |text: &str| -> Vec<u8> {
+        let units = text.encode_utf16().chain([0]);
+        units.flat_map(u16::to_le_bytes).collect()
+    };
+    let read = |bytes: &[u8], address: u64, on_pe: bool| {
+        let window = StringWindow {
+            bytes: bytes.to_vec(),
+            // The last byte of a GUID.
+            previous: Some(0x9a),
+            pure: false,
+            wide: on_pe,
+        };
+        string_literal(&window, address).map(|literal| literal.text)
+    };
+    assert_eq!(
+        read(&wide("ViewDone"), 0x1000, true).as_deref(),
+        Some("L\"ViewDone\"")
+    );
+    assert_eq!(
+        read(b"nan(ind)\0", 0x1000, true).as_deref(),
+        Some("\"nan(ind)\"")
+    );
+    // Too short, not ASCII, not aligned, or not PE: it may be other data.
+    assert_eq!(read(b"abc\0", 0x1000, true), None);
+    assert_eq!(read(&wide("abc"), 0x1000, true), None);
+    assert_eq!(read("\u{e9}t\u{e9}s".as_bytes(), 0x1000, true), None);
+    assert_eq!(read(&wide("ViewDone"), 0x1002, true), None);
+    assert_eq!(read(b"nan(ind)\0", 0x1000, false), None);
 }
 
 #[test]

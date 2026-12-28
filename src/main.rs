@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -419,6 +420,12 @@ struct OneCallTarget {
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
+    /// Decompile's `--readable-floats`.
+    #[arg(skip)]
+    readable_floats: bool,
+    /// Decompile's `--readable`.
+    #[arg(skip)]
+    readable: bool,
 }
 
 impl OneCallTarget {
@@ -613,6 +620,11 @@ impl OneCallTarget {
                         shape,
                     )
                 };
+                if self.readable {
+                    zword::readable::apply(session, &mut result);
+                } else if self.readable_floats {
+                    zword::readable_floats::apply(session, &mut result);
+                }
                 let brief = detail == onecall::Detail::Brief;
                 if let Some(pdb) = &pdb {
                     result["pdb"] = zword::types::symbols::shown(pdb.clone(), brief);
@@ -2043,6 +2055,16 @@ enum Command {
         /// one page (--max-bytes defaults to 1048576). Errors go to stderr.
         #[arg(long, conflicts_with_all = ["text", "evidence"])]
         emit_c: bool,
+        /// Print x86 scalar floating-point arithmetic as C operators with
+        /// the values of constants, not as the SSE intrinsics that keep the
+        /// whole register and MXCSR. The stored pseudocode does not change.
+        #[arg(long, conflicts_with_all = ["emit_c", "evidence"])]
+        readable_floats: bool,
+        /// Shorten the printed text: the floating-point form of
+        /// --readable-floats, class names for vtables, byte offsets, `x += n`,
+        /// and one note instead of a mark on every inferred call.
+        #[arg(long, conflicts_with_all = ["emit_c", "evidence"])]
+        readable: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -2238,7 +2260,7 @@ enum Command {
         detail: DetailArgument,
         /// Instructions separated by ;, each a mnemonic and operand constraints.
         pattern: String,
-        /// auto (stored sweep graphs when a sweep exists, else linear), functions, or linear.
+        /// auto (linear; stored sweep graphs where the code has no addresses), functions (sweep graphs), or linear.
         #[arg(long, default_value = "auto")]
         source: String,
         /// Linear source: decode only this executable section.
@@ -4831,6 +4853,8 @@ fn run(command: Command) -> Result<()> {
             export,
             text,
             emit_c,
+            readable_floats,
+            readable,
         } => {
             if emit_c {
                 anyhow::ensure!(
@@ -4871,6 +4895,8 @@ fn run(command: Command) -> Result<()> {
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);
+            target.readable_floats = readable_floats;
+            target.readable = readable;
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 if entry {

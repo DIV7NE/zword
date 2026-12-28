@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 //! Match signature sets against the function starts of a binary.
 //!
 //! The lookup key of a signature is its first [`KEY_BYTES`] bytes under its
@@ -73,7 +74,17 @@ pub struct Index {
     pub too_short: usize,
 }
 
+/// A name as it compares with the same name from another source, without an ELF
+/// symbol version or an argument size.
+///
+/// MSVC code reaches an import through its slot `__imp_X`, which an image's
+/// import table names `X`. In a decorated C++ name (`?clear@A@@...`) the
+/// text behind `@` is the class and the type, not a version.
 fn normalize(name: &str) -> &str {
+    let name = name.strip_prefix("__imp_").unwrap_or(name);
+    if name.starts_with('?') {
+        return name;
+    }
     name.split('@').next().unwrap_or(name)
 }
 
@@ -330,12 +341,15 @@ fn x86_boundary(after: Option<&[u8]>) -> bool {
 }
 
 /// Match every candidate start. `table_names` gives the names the image's
-/// own tables give an address.
+/// own tables give an address. `stubs` names the import a stub jumps to where
+/// a library may hold the stub under a name of its own (`__acrt_FlsGetValue`):
+/// such a name confirms a reference and contradicts none.
 pub fn run(
     index: &Index,
     memory: &dyn Memory,
     candidates: &[u64],
     table_names: &HashMap<u64, Vec<String>>,
+    stubs: &HashMap<u64, Vec<String>>,
     mut keep_going: impl FnMut() -> bool,
 ) -> (Vec<MatchRow>, Counts, bool) {
     let mut counts = Counts::default();
@@ -380,15 +394,16 @@ pub fn run(
     // confidence (hard: they can contradict), and what those matches'
     // references say lives at their targets (learned: they only confirm).
     let mut hard: HashMap<u64, Vec<String>> = table_names.clone();
-    let mut learned: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut learned: HashMap<u64, Vec<String>> = stubs.clone();
     let mut rows = Vec::new();
     for pass in 0..PASSES {
-        let decided: Vec<(MatchRow, Option<usize>)> = found
+        let mut decided: Vec<(MatchRow, Option<usize>)> = found
             .iter()
             .map(|(address, hits)| {
                 decide(index, memory, *address, hits, &hard, &learned, table_names)
             })
             .collect();
+        demote_repeated(&mut decided);
         if pass + 1 < PASSES {
             for ((row, winner), (address, hits)) in decided.iter().zip(&found) {
                 if row.status != "matched" || row.confidence == "low" {
@@ -442,6 +457,34 @@ pub fn run(
         }
     }
     (rows, counts, finished)
+}
+
+/// A linker puts one copy of a library function into an image. Where one
+/// name matches at several starts, its body is a shape other code shares, and
+/// it names only the start that more references confirm than any other.
+fn demote_repeated(decided: &mut [(MatchRow, Option<usize>)]) {
+    let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
+    for (number, (row, _)) in decided.iter().enumerate() {
+        if row.shown
+            && let Some(name) = &row.name
+        {
+            starts.entry(name.clone()).or_default().push(number);
+        }
+    }
+    for numbers in starts.into_values().filter(|numbers| numbers.len() > 1) {
+        let confirmed = |number: usize| decided[number].0.references.confirmed;
+        let most = numbers.iter().map(|&n| confirmed(n)).max().unwrap_or(0);
+        let mut leaders = numbers.iter().filter(|&&n| confirmed(n) == most);
+        let leader = leaders.next().copied();
+        let kept = leader.filter(|_| leaders.next().is_none());
+        for number in numbers {
+            if Some(number) != kept {
+                let row = &mut decided[number].0;
+                row.confidence = "low".into();
+                row.shown = false;
+            }
+        }
+    }
 }
 
 /// The address a reference designates in the matched bytes at `address`.
@@ -712,6 +755,18 @@ fn decide(
             if scored.signature.name.contains(".cold") {
                 out.confidence = "low".into();
             }
+            // A short wrapper (`fopen` calls `_fsopen`) whose every reference
+            // is confirmed is as good as its references.
+            let references = &out.references;
+            if out.confidence == "low"
+                && out.rejected.is_empty()
+                && !out.continues
+                && references.recorded > 0
+                && references.unknown == 0
+                && !scored.signature.name.contains(".cold")
+            {
+                out.confidence = "medium".into();
+            }
             out.shown = out.confidence != "low" && out.table_name.is_none();
             (out, Some(scored.hit))
         }
@@ -837,6 +892,7 @@ mod tests {
             &memory,
             &[0x1000, 0x1028, 0x1050, 0x2000],
             &HashMap::new(),
+            &HashMap::new(),
             || true,
         );
         assert!(finished);
@@ -851,7 +907,14 @@ mod tests {
         assert!(!rows[1].shown);
         // When code that is no start follows the matched bytes, the function
         // is longer than the signature: low confidence, not shown.
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert!(rows[0].continues && rows[0].confidence == "low" && !rows[0].shown);
         assert!(x86_boundary(Some(&[0x66, 0x2e, 0x0f, 0x1f, 0x84])));
         assert!(x86_boundary(Some(&[0xf3, 0x0f, 0x1e, 0xfa])));
@@ -864,7 +927,14 @@ mod tests {
             base: 0x1000,
             data: changed,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert!(rows.is_empty());
     }
 
@@ -894,21 +964,115 @@ mod tests {
         let memory = Bytes { base: 0x1000, data };
         let mut names = HashMap::new();
         names.insert(0x3000u64, vec!["close".to_owned()]);
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &names, || true);
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &names, &HashMap::new(), || true);
         assert_eq!(rows[0].status, "matched");
         assert_eq!(rows[0].name.as_deref(), Some("wrap_close"));
         assert_eq!(rows[0].references.confirmed, 1);
         assert_eq!(rows[0].rejected, vec!["wrap_open"]);
         // Without names the two stay a set.
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[0].status, "ambiguous");
         assert_eq!(rows[0].candidate_count, 2);
         // A table name no candidate expects rejects them all.
         names.insert(0x3000u64, vec!["read".to_owned()]);
-        let (rows, counts, _) = run(&index, &memory, &[0x1000], &names, || true);
+        let (rows, counts, _) = run(&index, &memory, &[0x1000], &names, &HashMap::new(), || true);
         assert_eq!(rows[0].status, "rejected");
         assert!(!rows[0].shown);
         assert_eq!((counts.ambiguous, counts.rejected_by_reference), (0, 1));
+        // The name of an import a stub jumps to rejects none, and confirms.
+        let stubs = HashMap::from([(0x3000u64, vec!["read".to_owned()])]);
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), &stubs, || true);
+        assert_eq!(rows[0].status, "ambiguous");
+        let stubs = HashMap::from([(0x3000u64, vec!["close".to_owned()])]);
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), &stubs, || true);
+        assert_eq!(rows[0].name.as_deref(), Some("wrap_close"));
+    }
+
+    #[test]
+    fn a_short_wrapper_is_named_when_its_reference_is_confirmed() {
+        // sub rsp, 0x28; call; add rsp, 0x28; ret: 9 bytes besides the call.
+        let wrapper = [
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ];
+        let masks = vec![Mask {
+            offset: 5,
+            bits: vec![0; 4],
+        }];
+        let call = Reference {
+            offset: 5,
+            kind: RefKind::Call,
+            adjust: 4,
+            target: b"inner".to_vec(),
+        };
+        let index = Index::new(
+            vec![set(vec![signature("outer", &wrapper, masks, vec![call])])],
+            Arch::X86_64,
+        );
+        let memory = Bytes {
+            base: 0x1000,
+            data: wrapper.to_vec(),
+        };
+        let none = HashMap::new();
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &none, &none, || true);
+        assert!(!rows[0].shown && rows[0].confidence == "low", "{rows:?}");
+        let names = HashMap::from([(0x1009u64, vec!["inner".to_owned()])]);
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &names, &none, || true);
+        assert!(rows[0].shown, "{rows:?}");
+        assert_eq!(rows[0].name.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_name_that_matches_at_many_starts_names_the_confirmed_one_only() {
+        let masks = vec![Mask {
+            offset: 10,
+            bits: vec![0; 4],
+        }];
+        let shape = body(6);
+        let call = Reference {
+            offset: 10,
+            kind: RefKind::Call,
+            adjust: 4,
+            target: b"open".to_vec(),
+        };
+        let index = Index::new(
+            vec![set(vec![signature("init", &shape, masks, vec![call])])],
+            Arch::X86_64,
+        );
+        let memory = Bytes {
+            base: 0x1000,
+            data: shape.repeat(3),
+        };
+        let starts = [0x1000, 0x1028, 0x1050];
+        let shown = |names: &HashMap<u64, Vec<String>>, starts: &[u64]| {
+            let (rows, _, _) = run(&index, &memory, starts, names, &HashMap::new(), || true);
+            let shown = rows.into_iter().filter(|row| row.shown);
+            shown.map(|row| row.address).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&HashMap::new(), &starts), Vec::<u64>::new());
+        // The call of the second copy reaches the function the library's does.
+        let value = i32::from_le_bytes(shape[10..14].try_into().unwrap());
+        let target = 0x1028_u64
+            .wrapping_add(14)
+            .wrapping_add(value as i64 as u64);
+        let names = HashMap::from([(target, vec!["open".to_owned()])]);
+        assert_eq!(shown(&names, &starts), [0x1028]);
+    }
+
+    #[test]
+    fn names_compare_without_import_prefix_and_with_their_class() {
+        let index = Index::new(Vec::new(), Arch::X86_64);
+        assert!(index.same_name("IsDebuggerPresent", "__imp_IsDebuggerPresent"));
+        assert!(!index.same_name("IsDebuggerPresent", "__imp_GetLastError"));
+        assert!(index.same_name("memcpy@@GLIBC_2.14", "memcpy"));
+        assert!(index.same_name("?f@A@@QEAAXXZ", "__imp_?f@A@@QEAAXXZ"));
+        assert!(!index.same_name("?f@A@@QEAAXXZ", "?f@B@@QEAAXXZ"));
     }
 
     #[test]
@@ -944,7 +1108,14 @@ mod tests {
             base: 0x1000,
             data: bytes,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000, 0x1028], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000, 0x1028],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[1].name.as_deref(), Some("use_a"));
         assert_eq!(rows[0].status, "matched", "{:?}", rows[0]);
         assert_eq!(rows[0].name.as_deref(), Some("throw_a"));
@@ -973,7 +1144,14 @@ mod tests {
             base: 0x1000,
             data: bytes,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000, 0x1028], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000, 0x1028],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[0].name.as_deref(), Some("twin_b"), "{:?}", rows[0]);
         assert_eq!(rows[0].references.confirmed, 1);
     }

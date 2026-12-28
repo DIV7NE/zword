@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -3156,6 +3157,7 @@ const MAX_CHECKED_DIRECTORIES: usize = 4096;
 /// with [`private_file_options`], which never follows a link in the last
 /// component.
 pub(crate) fn ensure_store_directory(root: &Path, leaf: &Path) -> Result<()> {
+    DIRECTORIES_MADE.fetch_add(1, Ordering::Relaxed);
     use std::path::Component;
 
     let relative = leaf.strip_prefix(root).with_context(|| {
@@ -3234,6 +3236,7 @@ fn admit_function_cached_file(path: &Path, opened: &File) -> Result<()> {
 
 /// [`ensure_store_directory`] for a function directory or a directory in it.
 pub(crate) fn ensure_function_directory(dir: &Path, leaf: &Path) -> Result<()> {
+    DIRECTORIES_MADE.fetch_add(1, Ordering::Relaxed);
     let relative = leaf
         .strip_prefix(dir)
         .context("leaf is outside its directory")?;
@@ -4937,7 +4940,40 @@ fn best_graph_under(
 /// included, is not a missing directory.
 pub(crate) fn function_dir_missing(root: &Path, binary_id: &str, address: u64) -> Result<bool> {
     let dir = function_dir(root, binary_id, address)?;
-    Ok(fs::metadata(&dir).is_err_and(|error| error.kind() == ErrorKind::NotFound))
+    let missing =
+        |dir: &Path| fs::metadata(dir).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    let Some(all) = dir.parent() else {
+        return Ok(missing(&dir));
+    };
+    // A sweep asks for every function, and a store it fills has no such
+    // directory at all. Another process may make one within the time this is
+    // remembered: its packs are then not reused, and the function is analyzed.
+    let made = DIRECTORIES_MADE.load(Ordering::Relaxed);
+    let known = NO_FUNCTION_DIRECTORIES.with_borrow(|known| {
+        known.as_ref().is_some_and(|(path, at, before)| {
+            *before == made && at.elapsed() < MISSING_FOR && path == all
+        })
+    });
+    if known {
+        return Ok(true);
+    }
+    if missing(all) {
+        NO_FUNCTION_DIRECTORIES.set(Some((all.to_owned(), std::time::Instant::now(), made)));
+        return Ok(true);
+    }
+    Ok(missing(&dir))
+}
+
+/// How long [`function_dir_missing`] remembers that a binary has no
+/// directories of per-function files.
+const MISSING_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+/// Counts the store directories this process went to make, after which
+/// nothing is remembered as missing.
+static DIRECTORIES_MADE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static NO_FUNCTION_DIRECTORIES: std::cell::RefCell<Option<(PathBuf, std::time::Instant, u64)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// `pe_x64_directory_reads_alike` where it can matter: for `Current`.
@@ -5922,11 +5958,7 @@ impl<'a> CompactSearchGraph<'a> {
             return Ok(None);
         }
         #[cfg(windows)]
-        trust::admit_local_cached_file(
-            root,
-            located.container(),
-            &File::open(located.container())?,
-        )?;
+        located.admit()?;
         // Adjacent candidates share compressed columns. A paged lookup
         // only reuses an inflated segment after re-reading its stored bytes.
         let (header, mut reader) = located.open(64, true)?;

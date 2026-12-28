@@ -1,3 +1,4 @@
+// Modified by DIV7NE in 2026 from sai2fast/zword 0.2.6; see CHANGES-DIV7NE.md.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -2697,6 +2698,8 @@ pub(crate) enum AnalysisProfile {
     ///   uses one stays an unresolved jump (`reads_intel_macho_tables`).
     /// - In PE i386 images a path goes on behind the call of an import that
     ///   does not return (`pe_import_calls::pe32_ends`).
+    /// - In ELF x86-64 images no jump table is kept in a graph with more
+    ///   warnings than it lists (`refusals_kept`).
     ///
     /// Identical to `Current` for every other format and architecture;
     /// these keep the analyzer names they had.
@@ -2705,6 +2708,8 @@ pub(crate) enum AnalysisProfile {
     /// whose semantic key has bit 60 and lacks bit 89 arrive here. In the
     /// images of [`takes_outputs_026`] calls that do not return are proven at
     /// most two calls deep and only where nothing continues behind the call.
+    /// In ELF x86-64 images no jump table is kept in a graph with more warnings
+    /// than it lists (`refusals_kept`).
     ///
     /// Identical to `Current` for every other format and architecture; the
     /// graphs keep the analyzer names they had.
@@ -2963,8 +2968,8 @@ impl AnalysisProfile {
             | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
-                in_code: true,
                 any_size: image.pe_x64_large_exception_directory(),
+                ..PeUnwindRule::from(true)
             },
             Self::PrePeAnySizeDirectory => PeUnwindRule::from(true),
             _ => PeUnwindRule::from(false),
@@ -3500,6 +3505,12 @@ fn analyze_whole_function(
     // bit 89 arrive as `PreOutputs026` or an earlier profile.
     let outputs_026 = profile == AnalysisProfile::Current
         && takes_outputs_026(&image.info.format, &image.info.architecture);
+    // Only `Current` itself keeps a table whose graph has more warnings than
+    // it lists. Every plan of 0.2.5 or earlier arrives under another profile
+    // and keeps the graphs it was made with.
+    let past_warning_limit = profile == AnalysisProfile::Current
+        && matches!(image.info.format.as_str(), "elf" | "pe")
+        && image.info.architecture == "x86_64";
     let profile = match profile {
         AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
         profile => profile,
@@ -3777,8 +3788,14 @@ fn analyze_whole_function(
                 && image.info.format == "elf"
                 && image.info.architecture == "x86_64"),
         macho: intel_macho_tables,
+        past_warning_limit,
+        ranges: past_warning_limit && image.info.format == "pe",
         ..dispatch_forms(image, profile, intel_macho_tables)
     };
+    // Only `Current` itself follows a PE x64 stack-cookie helper through
+    // its loops (`PeUnwindRule::cookie_loops`). Sweeps v139 and v144 keep
+    // the graphs they were made with.
+    let cookie_loops = matches!(profile, AnalysisProfile::Current) && !legacy_shifted_immediates;
     // Only `Current` itself settles the calls of PE x64 code that do not
     // return over the direct-call graph ([`settles_pe_noreturn_closure`]).
     // Sweeps v137 (ELF x86-64) and v139 (PE x64) arrive as
@@ -3786,6 +3803,10 @@ fn analyze_whole_function(
     // shifted tables of `dispatch_forms`.
     let pe_noreturn_closure =
         matches!(profile, AnalysisProfile::Current) && settles_pe_noreturn_closure(image);
+    // Only `Current` itself reads the continuations of every FH3 catch
+    // (`PeUnwindRule::fh3_catches`). Sweeps v139 and v144 keep the graphs
+    // they were made with.
+    let fh3_catches = matches!(profile, AnalysisProfile::Current) && !legacy_shifted_immediates;
     let profile = match profile {
         AnalysisProfile::PreUnoptimizedDispatch | AnalysisProfile::PreShiftedDispatch => {
             AnalysisProfile::Current
@@ -3832,7 +3853,11 @@ fn analyze_whole_function(
     // unwind records in read-only code (`AnalysisProfile::pe_unwind_rule`).
     // Sweeps v112 to v123 arrive as `PrePeUnwindInCode` and keep every
     // other rule of `Current`.
-    let unwind_in_code = profile.pe_unwind_rule(image);
+    let unwind_in_code = PeUnwindRule {
+        cookie_loops,
+        fh3_catches,
+        ..profile.pe_unwind_rule(image)
+    };
     // Only `Current` settles calls that do not return over the direct-call
     // graph and ends a path where a call's fallthrough leaves the function
     // (issue #24), and only for the images of [`settles_noreturn_closure`].
@@ -3941,6 +3966,9 @@ pub(crate) fn dispatch_forms(
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
         macho: false,
+        // Decided there as well.
+        past_warning_limit: false,
+        ranges: false,
     }
 }
 
@@ -5595,6 +5623,7 @@ fn refine(
     pe_unwind: PeUnwindRule,
     unoptimized_dispatch: crate::jump_table::DispatchForms,
 ) -> Result<FunctionGraph> {
+    let _refusals = refusals_kept::enter(unoptimized_dispatch.past_warning_limit);
     let profile = analysis_profile.decoding();
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
         traverse_for_refinement(
@@ -5638,6 +5667,8 @@ fn refine(
     };
     let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
     let mut proposals = TableProposals::default();
+    // Calls that end their path at the rows of a table, by the table.
+    let mut table_ends: BTreeMap<u64, u64> = BTreeMap::new();
     // Mach-O arm64 under `Current` itself follows a `BR` to the address an
     // ADRP and an ADD on its one path form (sweeps from v168).
     let register_branches = isa == InstructionSet::Aarch64
@@ -5708,13 +5739,40 @@ fn refine(
                 break;
             }
             tables.push(dispatch);
-            let proposed = analyze(&tables, &noreturn).ok().and_then(|candidate| {
+            let verified = |candidate: FunctionGraph| {
                 let guards = tables
                     .iter()
                     .map(|table| verified_dispatch(&candidate, table, true, reentry_image))
-                    .collect::<Option<Vec<_>>>()?;
-                Some((candidate, guards))
-            });
+                    .collect::<Option<Vec<_>>>();
+                match guards {
+                    Some(guards) => Ok((candidate, guards)),
+                    None => Err(candidate),
+                }
+            };
+            let proposed = match analyze(&tables, &noreturn).map(verified) {
+                Ok(Ok(proposed)) => Some(proposed),
+                Ok(Err(refused)) if unoptimized_dispatch.ranges => {
+                    // Its cases may end in a call right in front of the
+                    // table, behind which the graph read the rows as code.
+                    let ends = calls_before_tables(image, &refused, isa, &tables);
+                    let mut trial = noreturn.clone();
+                    let mut cut = Vec::new();
+                    for (address, table, evidence) in ends {
+                        if trial.insert(address, evidence).is_none() {
+                            cut.push((address, table));
+                        }
+                    }
+                    let proposed = (!cut.is_empty())
+                        .then(|| verified(analyze(&tables, &trial).ok()?).ok())
+                        .flatten();
+                    if proposed.is_some() {
+                        noreturn = trial;
+                        table_ends.extend(cut);
+                    }
+                    proposed
+                }
+                _ => None,
+            };
             if let Some((candidate, guards)) = proposed {
                 for (table, guards) in tables.iter_mut().zip(guards) {
                     table.evidence.reentry_guards = guards;
@@ -5798,11 +5856,27 @@ fn refine(
                 }
                 None => {
                     changed = true;
-                    false
+                    // A case found since may come back with a larger value:
+                    // the table then has the rows for it too. Or it comes
+                    // back past the check another reader relied on.
+                    let taken = current.iter().find(|again| {
+                        again.jump_address == table.jump_address && again.takes_over(table)
+                    });
+                    if let Some(again) = taken {
+                        *table = again.clone();
+                    }
+                    taken.is_some()
                 }
             }
         });
         if changed {
+            noreturn.retain(|address, _| {
+                table_ends.get(address).is_none_or(|end| {
+                    tables
+                        .iter()
+                        .any(|table| table.evidence.table_address == *end)
+                })
+            });
             graph = analyze(&tables, &noreturn)?;
         }
         settled = !changed || tables.is_empty();
@@ -5811,7 +5885,25 @@ fn refine(
         // Not settled within the bound: keep no table rather than one that
         // was not confirmed on the graph it completes.
         tables.clear();
+        noreturn.retain(|address, _| !table_ends.contains_key(address));
         graph = analyze(&tables, &noreturn)?;
+    }
+    if tables.iter().any(crate::jump_table::Dispatch::is_tracked) {
+        // Rows may have been added since the proposal was verified.
+        let refused = tables
+            .iter()
+            .any(|table| verified_dispatch(&graph, table, true, reentry_image).is_none());
+        if refused {
+            tables.retain(|table| !table.is_tracked());
+            noreturn.retain(|address, _| {
+                table_ends.get(address).is_none_or(|end| {
+                    tables
+                        .iter()
+                        .any(|table| table.evidence.table_address == *end)
+                })
+            });
+            graph = analyze(&tables, &noreturn)?;
+        }
     }
     let tail = tail_jumps(image, &graph, isa);
     if !tail.is_empty() {
@@ -6041,6 +6133,51 @@ fn function_end_calls(
         }
     }
     found
+}
+
+/// Calls of `graph` that still fall through into the rows of one of `tables`,
+/// or into alignment padding in front of them: with the table's address and
+/// the evidence as the text of the warning. MSVC places a table right behind
+/// the function's last call when that does not return (a failed range check).
+/// The jump reads the bytes as rows, so they are no code.
+fn calls_before_tables(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+) -> Vec<(u64, u64, String)> {
+    let spans: Vec<(std::ops::Range<u64>, u64)> = tables
+        .iter()
+        .flat_map(|table| {
+            let end = table.evidence.table_address;
+            table.data_ranges().map(move |span| (span, end))
+        })
+        .collect();
+    let holds = |address: u64| spans.iter().any(|(span, _)| span.contains(&address));
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| {
+            matches!(record.flow.as_str(), "call" | "indirect_call")
+                && !record.successors.is_empty()
+        })
+        .filter_map(|record| {
+            let next = record.address.checked_add(u64::from(record.size))?;
+            let Some(AfterCall::DeclaredStart(start)) = after_call(image, isa, next, &holds) else {
+                return None;
+            };
+            let (_, table) = spans.iter().find(|(span, _)| span.contains(&start))?;
+            Some((
+                record.address,
+                *table,
+                format!(
+                    "{FUNCTION_END_WARNING_PREFIX}call at 0x{:x}: the function's jump table follows it at 0x{start:x}; the call does not return here, or control continues outside this function",
+                    record.address
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// Prefix of the warning naming a jump by which a compiler-split part of a
@@ -8098,6 +8235,17 @@ impl FunctionGraph {
     }
 }
 
+/// Whether a graph warning says nothing against a jump table of the graph:
+/// a transfer that stays unresolved, or a path that ends.
+fn leaves_tables_alone(warning: &str) -> bool {
+    warning.starts_with(NORETURN_WARNING_PREFIX)
+        || warning.starts_with(FUNCTION_END_WARNING_PREFIX)
+        || warning.starts_with("unresolved indirect call at")
+        || warning.starts_with(crate::gba_flow::REGISTER_CALL_PREFIX)
+        || warning.starts_with("unresolved indirect branch at")
+        || warning.starts_with("interrupt or exception at")
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
 /// that is partial only because other indirect transfers stay unresolved.
@@ -8110,12 +8258,8 @@ fn verified_dispatch(
     let acceptable = graph.status == AnalysisStatus::Complete
         || (relaxed
             && graph.warnings.iter().all(|warning| {
-                warning.starts_with(NORETURN_WARNING_PREFIX)
-                    || warning.starts_with(FUNCTION_END_WARNING_PREFIX)
-                    || warning.starts_with("unresolved indirect call at")
-                    || warning.starts_with(crate::gba_flow::REGISTER_CALL_PREFIX)
-                    || warning.starts_with("unresolved indirect branch at")
-                    || warning.starts_with("interrupt or exception at")
+                leaves_tables_alone(warning)
+                    || (warning == WARNINGS_OMITTED && refusals_kept::active())
             }));
     if !acceptable {
         return None;
@@ -10309,7 +10453,7 @@ fn push_reason(warnings: &mut Vec<String>, message: String) {
     }
     warnings.truncate(MAX_WARNINGS);
     warnings[MAX_WARNINGS - 1] = message;
-    warnings.push("additional warnings omitted after limit".to_owned());
+    warnings.push(WARNINGS_OMITTED.to_owned());
 }
 
 /// A warning the decompiler reads, kept whatever else the graph warns of:
@@ -10331,11 +10475,91 @@ fn push_kept(warnings: &mut Vec<String>, message: String) {
     warnings[place] = message;
 }
 
+/// Whether a full warning list keeps every reason to refuse a jump table
+/// ([`push_warning`]), so that omitted warnings are none
+/// ([`verified_dispatch`]). Only [`refine`] does, for ELF x86-64 images under
+/// `AnalysisProfile::Current` itself (`jump_table::DispatchForms::past_warning_limit`):
+/// other graphs keep the warnings and the tables they were made with.
+mod refusals_kept {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(super) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
+/// Add a warning, up to [`MAX_WARNINGS`]. Past that, under
+/// [`refusals_kept`], one that counts against a jump table takes the place
+/// of one that does not.
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
-    } else if warnings.len() == MAX_WARNINGS {
+        return;
+    }
+    if warnings.len() == MAX_WARNINGS {
         warnings.push(WARNINGS_OMITTED.to_owned());
+    }
+    if !refusals_kept::active() || leaves_tables_alone(&message) {
+        return;
+    }
+    // Without a call to replace, another harmless warning goes. With none of
+    // those either, the list is all reasons to refuse, and one more adds
+    // nothing.
+    let place = warnings
+        .iter()
+        .rposition(|warning| warning.starts_with("unresolved indirect call at"))
+        .or_else(|| {
+            warnings
+                .iter()
+                .rposition(|warning| leaves_tables_alone(warning))
+        });
+    if let Some(place) = place {
+        warnings[place] = message;
+    }
+}
+
+#[cfg(test)]
+mod warning_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_past_the_limit_never_hides_a_reason_to_refuse_a_table() {
+        let _kept = refusals_kept::enter(true);
+        let mut warnings = Vec::new();
+        push_warning(
+            &mut warnings,
+            "unresolved indirect branch at 0x1".to_owned(),
+        );
+        for call in 0..2 * MAX_WARNINGS {
+            push_warning(
+                &mut warnings,
+                format!("unresolved indirect call at 0x{call:x}"),
+            );
+        }
+        assert_eq!(warnings.len(), MAX_WARNINGS + 1);
+        assert_eq!(warnings.last().map(String::as_str), Some(WARNINGS_OMITTED));
+        push_warning(&mut warnings, "decoder stopped at 0x2".to_owned());
+        assert_eq!(warnings.len(), MAX_WARNINGS + 1);
+        assert!(warnings.contains(&"decoder stopped at 0x2".to_owned()));
+        assert!(warnings.contains(&"unresolved indirect branch at 0x1".to_owned()));
+        assert_eq!(warnings.last().map(String::as_str), Some(WARNINGS_OMITTED));
     }
 }
 
@@ -10354,6 +10578,17 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// of stored and derived artifacts that need a real graph.
 #[cfg(test)]
 pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGraph {
+    test_x64_graph_of(bytes, base, entry, 64)
+}
+
+/// [`test_x64_graph`] of a function of up to `max_instructions`.
+#[cfg(test)]
+pub(crate) fn test_x64_graph_of(
+    bytes: &[u8],
+    base: u64,
+    entry: u64,
+    max_instructions: usize,
+) -> FunctionGraph {
     struct Bytes(Vec<u8>, u64);
 
     impl CodeSource for Bytes {
@@ -10371,7 +10606,7 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
         &Bytes(bytes.to_vec(), base),
         entry,
         Limits {
-            max_instructions: 64,
+            max_instructions,
             max_blocks: 16,
         },
         InstructionSet::X86,
