@@ -23,6 +23,7 @@ One tool per job. Tools marked *invoke* are not direct tools of the `compact` ca
 | References to a function or address | `xrefs`; by function `callers`, `callees` | `{"path":"app.exe","address":"0x140029de8"}` |
 | Argument values at call sites | `caller_args` | `{"path":"app.exe","name":"CreateFileW","arg":1}` |
 | What a data symbol holds | `resolve_data` (*invoke*) | `{"path":"Foundation","name":"_NSFoundationVersionNumber"}` |
+| What a variable or object held in a running program | `read_snapshot` (*invoke*) | `{"path":"app.exe","snapshot":"app.dmp","place":"0x1400d1060","depth":2}`; needs a Windows memory dump |
 | List functions | `list_functions` | `{"path":"app.exe","limit":256}` |
 | List all strings | `search_strings` (*invoke*) | `{"path":"app.exe","query":"error"}`; builds the string index on first use |
 | Resources | `read_pe_resources` (*invoke*); APK `android_resources` (*invoke*) | `{"path":"app.dll","decode":true}` |

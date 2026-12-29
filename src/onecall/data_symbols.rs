@@ -999,12 +999,16 @@ impl<'r, 'a> Reader<'r, 'a> {
 }
 
 /// Where a lookup of a data name or address landed.
-enum Lookup<'i> {
+pub(super) enum Lookup<'i> {
     Found(u64, Option<Name<'i>>),
     Response(Value),
 }
 
-fn lookup<'r>(reader: &Reader<'r, '_>, index: &'r FunctionIndex, text: &str) -> Lookup<'r> {
+pub(super) fn lookup<'r>(
+    reader: &Reader<'r, '_>,
+    index: &'r FunctionIndex,
+    text: &str,
+) -> Lookup<'r> {
     let exact = NameQuery {
         text: text.to_owned(),
         ..NameQuery::default()

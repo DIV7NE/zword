@@ -317,6 +317,48 @@ fn names_of(session: &Session<'_>) -> Arc<callees::CalleeNames> {
     callees::for_binary(session.root, session.binary_id, image)
 }
 
+/// The graph `decompile` pins for the indexed function: loaded, or analysed
+/// and saved as that tool does.
+pub(super) fn function_graph(
+    session: &Session<'_>,
+    function: &Function,
+) -> Result<std::result::Result<crate::analysis::FunctionGraph, Value>> {
+    let entry = function.address;
+    let outcome = lookup::decompile_at_keeping_in_mode(
+        session.root,
+        session.binary_id,
+        entry,
+        1,
+        function.arm_mode(),
+        false,
+        || {
+            Ok(match session.image()? {
+                Ok((_, image)) => Ok(image.clone()),
+                Err(message) => Err(message.clone()),
+            })
+        },
+    );
+    let quick = match outcome {
+        Ok((QuickOutcome::Decompiled(quick), _)) => *quick,
+        Ok((QuickOutcome::Unsupported { message, .. }, _)) => {
+            return Ok(Err(session.unsupported(&message)));
+        }
+        Err(error) => return Ok(Err(failed(session, entry, &format!("{error:#}")))),
+    };
+    let loaded = store::load_function_graph(
+        session.root,
+        session.binary_id,
+        quick.address,
+        Some(&quick.graph.artifact_id),
+        MAX_GRAPH_INSTRUCTIONS,
+        MAX_GRAPH_BLOCKS,
+    );
+    Ok(match loaded {
+        Ok((graph, _)) => Ok(graph),
+        Err(error) => Err(failed(session, quick.address, &format!("{error:#}"))),
+    })
+}
+
 /// Load or analyse the indexed function and run the decompiler pipeline
 /// on its graph for the SSA values.
 fn analyse(session: &Session<'_>, function: &Function) -> Result<Prepared> {

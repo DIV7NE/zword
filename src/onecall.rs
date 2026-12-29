@@ -8685,6 +8685,9 @@ pub mod emulate;
 /// The live-debugger tools: a GDB remote protocol connection per binary.
 pub mod debugger;
 
+/// What a memory dump of the running program says of the binary.
+pub mod snapshot;
+
 /// Excerpts of saved pseudocode around listed uses.
 pub mod excerpt;
 

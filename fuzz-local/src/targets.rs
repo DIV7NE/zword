@@ -104,6 +104,11 @@ pub fn targets() -> Vec<Target> {
             about: "types-load of a separate debug file (DWARF .debug or PDB) against a fixed valid binary; direct PDB reader",
         },
         Target {
+            name: "minidump".into(),
+            run: minidump,
+            about: "the Windows memory dump reader: header, streams, module and memory lists, reads at and around every range, the info answer",
+        },
+        Target {
             name: "demangle".into(),
             run: demangle,
             about: "Itanium, MSVC, Swift and Rust demanglers, ObjC type encodings, C declaration parser, on raw strings",
@@ -769,6 +774,26 @@ fn debuginfo(ctx: &Ctx, bytes: &[u8]) -> Result<(), String> {
             ),
         );
     });
+    Ok(())
+}
+
+fn minidump(ctx: &Ctx, bytes: &[u8]) -> Result<(), String> {
+    let path = ctx.file("input.dmp", bytes);
+    let Ok(dump) = zword::minidump::Snapshot::open(&path) else {
+        return Ok(());
+    };
+    let _ = onecall::snapshot::info(&path, &dump, None);
+    for address in [0, 0x1000, 0x1_4000_0000, u64::MAX - 8] {
+        let read = dump.read(address, 4096).map_err(|error| error.to_string());
+        if read.is_ok_and(|read| read.len() > bytes.len()) {
+            return Err(format!("more memory at {address:#x} than the file has"));
+        }
+        let _ = dump.module_at(address);
+    }
+    for module in &dump.modules {
+        let _ = dump.read(module.base, 64);
+        let _ = dump.saved_in(module.range());
+    }
     Ok(())
 }
 

@@ -646,3 +646,54 @@ pub fn firmware() -> Vec<Seed> {
         named("xnu-plist", plist.as_bytes().to_vec()),
     ]
 }
+
+/// A full and a small memory dump with one module and two ranges.
+pub fn minidumps() -> Vec<Seed> {
+    let dump = |full: bool| {
+        let mut out = b"MDMP".to_vec();
+        for word in [0xa793, 3, 32, 0, 0, 0, 0] {
+            le32(&mut out, word);
+        }
+        let name = 68 + 56;
+        let modules = name + 4 + 10;
+        let memory = modules + 4 + 108;
+        let (kind, size) = if full { (9, 48) } else { (5, 36) };
+        for word in [7, 56, 68, 4, 112, modules, kind, size, memory] {
+            le32(&mut out, word);
+        }
+        le16(&mut out, 9);
+        out.resize(name as usize, 0);
+        le32(&mut out, 10);
+        for unit in "a.dll".encode_utf16() {
+            le16(&mut out, unit);
+        }
+        le32(&mut out, 1);
+        let row = out.len();
+        out.resize(row + 108, 0);
+        out[row..row + 8].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
+        out[row + 8..row + 12].copy_from_slice(&0x2000_u32.to_le_bytes());
+        out[row + 20..row + 24].copy_from_slice(&name.to_le_bytes());
+        let data = u64::from(memory + size);
+        if full {
+            out.extend_from_slice(&2_u64.to_le_bytes());
+            out.extend_from_slice(&data.to_le_bytes());
+        } else {
+            le32(&mut out, 2);
+        }
+        for (index, start) in [0x1000_u64, 0x1_4000_0000].into_iter().enumerate() {
+            out.extend_from_slice(&start.to_le_bytes());
+            if full {
+                out.extend_from_slice(&16_u64.to_le_bytes());
+            } else {
+                le32(&mut out, 16);
+                le32(&mut out, data as u32 + 16 * index as u32);
+            }
+        }
+        out.extend_from_slice(b"0123456789abcdefMZ..............");
+        out
+    };
+    vec![
+        Seed::new("minidump:full".to_owned(), dump(true)),
+        Seed::new("minidump:small".to_owned(), dump(false)),
+    ]
+}

@@ -41,6 +41,7 @@ patches. They are not a list of defects known to affect today's tree.
 | `preview` | native previews (lift, SSA, pseudocode) of the entry and discovered functions, `decompile_at` |
 | `decode` | instruction decoders and lifters: first byte selects x86-64, i386, AArch64, ARM, RISC-V 32/64, MIPS (LE/BE/64), PowerPC (32/64/64LE), SPARC (32/v9), AVR, Xtensa; the rest is the code of a minimal ELF |
 | `debuginfo` | separate debug files (DWARF `.debug`, PDB) loaded against a fixed binary, then decompile with the stored types; the PDB reader directly |
+| `minidump` | the Windows memory dump reader (`snapshot`) |
 | `demangle` | Itanium, MSVC, Swift demanglers, ObjC type encodings, the C declaration parser |
 | `interop` | Ghidra XML, IDC, MAP, nm, CSV readers and the full import (types applied) and re-export against a fixed binary |
 | `firmware` | devicetree, IM4M (DER), trust cache, XNU plist, RTKit, SEP, iBoot, raw firmware, LZVN, LZBITMAP, pbzx/xz, AEA, Apple Archive, decmpfs, Android resources, ISO 9660, XDVDFS, XBE, PlayStation PKG/SFO/TIM/VAG, XA, kernel fixups, thread starts, kernelcache/fileset query (summary, kexts, syscalls, classes, names) |

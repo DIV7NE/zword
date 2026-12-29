@@ -65,6 +65,7 @@ Most questions take one call: `path` (relative to the import root) or `binary_id
 | What it calls | `callees` | `{"path":"gofmt","name":"main.main"}` |
 | Argument values at each call site | `caller_args` | `{"path":"app.exe","name":"CreateFileW","arg":1}` |
 | What a data symbol holds | `resolve_data` (*invoke*) | `{"path":"Foundation","name":"_NSFoundationVersionNumber"}` |
+| What a variable or object held in a running program | `read_snapshot` (*invoke*) | `{"path":"app.exe","snapshot":"app.dmp","place":"0x1400d1060","depth":2}`; needs a Windows memory dump |
 | List functions (no sweep) | `list_functions` | `{"path":"app.exe","limit":256}` |
 | List all strings | `search_strings` (*invoke*) | `{"path":"app.exe","query":"error"}` |
 | PE resources; APK resources | `read_pe_resources`; `android_resources` (*invoke*) | `{"path":"app.dll","decode":true}` |

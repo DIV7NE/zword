@@ -371,6 +371,7 @@ const PREPARES: &[&str] = &[
     "list_functions",
     "function_at",
     "resolve_data",
+    "read_snapshot",
     "function_coverage",
     "decompile",
     "xrefs",

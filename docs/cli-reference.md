@@ -323,6 +323,10 @@ If a decompilation reports `macho_cleanup_available`, pass its decompilation art
 
 Schema 3 can end a trace segment with `conditional_branch`. The stop records the original word, the value and test, and the `taken` and `fallthrough` segments. Those paths inherit the preceding steps and the corresponding branch condition. Each path has an explicit stop, including `infeasible_branch` when a constant rules it out and `branch_depth_limit` when nesting is capped.
 
+## Memory snapshots
+
+`zword snapshot info DUMP.dmp`, `zword snapshot read TARGET PLACE --snapshot DUMP.dmp [--words N | --type STRUCT] [--depth 1..4] [--base 0xADDRESS]`, `zword snapshot objects TARGET [CLASS] --snapshot DUMP.dmp [--query TEXT] [--offset N] [--limit N]` and `zword snapshot calls TARGET FUNCTION --snapshot DUMP.dmp` read a saved copy of a running program's memory: what a variable held, what an object looks like, which objects of a class exist, where calls through pointers went. 64-bit Windows programs only. The dump is read in place and never stored. See [Memory snapshots](snapshots.md).
+
 ## Export one native function as C
 
 Use `--emit-c` to save inferred C for inspection. The second command shows the supporting instruction bytes, coverage and artifact IDs in JSON.

@@ -2479,6 +2479,13 @@ enum Command {
         #[command(flatten)]
         args: zword::patch::cli::WriteArgs,
     },
+    /// Read a saved copy of a running program's memory (a Windows .dmp file):
+    /// what a variable held, what an object looks like, where calls through
+    /// pointers went. The dump is read in place and never stored.
+    Snapshot {
+        #[command(subcommand)]
+        question: SnapshotQuestion,
+    },
     /// List the C++ classes the image's RTTI names (MSVC or Itanium), with
     /// bases and vtable counts, and tables found only from constructors'
     /// stores (inferred). Paged. One call from a path.
@@ -5243,6 +5250,7 @@ fn run(command: Command) -> Result<()> {
         Command::PatchWrite { target, args } => {
             target.run(|session| zword::patch::cli::write(session, &args))?
         }
+        Command::Snapshot { question } => question.run()?,
         Command::Classes {
             target,
             detail,
@@ -5287,6 +5295,144 @@ fn run(command: Command) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Subcommand)]
+enum SnapshotQuestion {
+    /// The modules that were loaded, and how much memory the dump holds.
+    Info {
+        /// The .dmp file.
+        dump: PathBuf,
+        /// Only modules whose path contains this text (case-insensitive).
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// What the process held at a variable or an object.
+    Read {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// A name, 0xADDRESS of the file, or live:0xADDRESS of the process.
+        place: String,
+        #[command(flatten)]
+        dump: DumpArguments,
+        /// Words of eight bytes to show (1 to 512).
+        #[arg(long, default_value_t = 1, conflicts_with = "type")]
+        words: usize,
+        /// Show the fields of this struct or union (types-define, types-load).
+        #[arg(long = "type")]
+        r#type: Option<String>,
+        /// Pointers to follow (1 to 4): 1 says what a pointer reaches, 2
+        /// shows what is there.
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+    },
+    /// The C++ objects that lay in memory: which classes have any and how many,
+    /// or, for one class, where each is.
+    Objects {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// A class by name, or 0xADDRESS of its vtable. Objects of classes
+        /// derived from it are listed too. Without one, all classes.
+        class: Option<String>,
+        #[command(flatten)]
+        dump: DumpArguments,
+        /// Without a class: only classes whose name contains this text.
+        #[arg(long, conflicts_with = "class")]
+        query: Option<String>,
+        /// First row to return (the previous answer's next_offset).
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Rows per page (1 to 1000).
+        #[arg(long, default_value_t = onecall::snapshot::DEFAULT_OBJECTS)]
+        limit: usize,
+    },
+    /// Where a function's calls and jumps through pointers went.
+    Calls {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// A function name, or an address in it.
+        function: String,
+        #[command(flatten)]
+        dump: DumpArguments,
+    },
+}
+
+#[derive(Args)]
+struct DumpArguments {
+    /// The .dmp file of a process that ran this binary.
+    #[arg(long, value_name = "FILE.dmp")]
+    snapshot: PathBuf,
+    /// Where the binary's headers were in the process, for a module that no
+    /// list has because the process loaded it by itself.
+    #[arg(long, value_name = "0xADDRESS")]
+    base: Option<String>,
+}
+
+impl DumpArguments {
+    fn with<T>(&self, then: impl FnOnce(&onecall::snapshot::Input<'_>) -> Result<T>) -> Result<T> {
+        let base = self.base.as_deref().map(onecall::debugger::parse_hex);
+        then(&onecall::snapshot::Input {
+            path: &self.snapshot,
+            snapshot: &zword::minidump::Snapshot::open(&self.snapshot)?,
+            base: base.transpose()?,
+        })
+    }
+}
+
+impl SnapshotQuestion {
+    fn run(self) -> Result<()> {
+        use onecall::snapshot::{self, Place, Shape};
+        match self {
+            Self::Info { dump, query } => {
+                let open = zword::minidump::Snapshot::open(&dump)?;
+                let answer = snapshot::info(&dump, &open, query.as_deref());
+                println!("{}", serde_json::to_string(&answer)?);
+                Ok(())
+            }
+            Self::Read {
+                target,
+                place,
+                dump,
+                words,
+                r#type,
+                depth,
+            } => {
+                let place = Place::parse(&place)?;
+                let shape = Shape {
+                    words,
+                    type_name: r#type,
+                    depth,
+                };
+                dump.with(|input| {
+                    target.run(|session| snapshot::read(session, input, &place, &shape))
+                })
+            }
+            Self::Objects {
+                target,
+                class,
+                dump,
+                query,
+                offset,
+                limit,
+            } => {
+                let search = snapshot::Search {
+                    class,
+                    query,
+                    offset,
+                    limit,
+                };
+                dump.with(|input| target.run(|session| snapshot::objects(session, input, &search)))
+            }
+            Self::Calls {
+                target,
+                function,
+                dump,
+            } => {
+                let place = Place::parse(&function)?;
+                dump.with(|input| target.run(|session| snapshot::calls(session, input, &place)))
+            }
+        }
+    }
 }
 
 /// Arguments of `zword diff`.

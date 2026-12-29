@@ -355,6 +355,7 @@ pub fn for_target(target: &str, corpus_dirs: &[PathBuf]) -> Vec<Seed> {
         .map(|(index, text)| Seed::text(format!("rust:{index}"), text))
         .collect(),
         "zip_member" => from_common("zip", corpus::zip_seeds()),
+        "minidump" => crafted::minidumps(),
         "demangle" => MANGLED
             .iter()
             .enumerate()

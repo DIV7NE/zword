@@ -51,6 +51,7 @@ The three search tools page with `cursor` and `next_cursor`. A hit's `function` 
 | `value_origin` (*invoke*) | `at` (an instruction address), `what`: `arg:N`, `target`, `return`, `store`, `store-address` or `reg:NAME` |
 | `value_uses` (*invoke*) | `at`, `what`: `param:N` or `result` |
 | `resolve_data` (*invoke*) | `name` or `address`. Section, size, declared type, stored bytes, and the `pointee` through loader fixups |
+| `read_snapshot` (*invoke*) | `snapshot` (a Windows `.dmp` of the running program), `place`; `action` `read`, `objects` (with `class`), `calls` or `info`; `words`, `type`, `depth`. What a variable, an object or a pointer call held in that process at that moment ([snapshots](https://github.com/sai2fast/zword/blob/main/docs/snapshots.md)) |
 
 Every source and use is inferred; instruction addresses, string bytes and table names are observed.
 

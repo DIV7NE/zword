@@ -1637,7 +1637,7 @@ fn debug<R: ReadAt>(
     Ok(Some(debug))
 }
 
-fn guid(bytes: &[u8]) -> Option<String> {
+pub(crate) fn guid(bytes: &[u8]) -> Option<String> {
     let data1 = u32_at(bytes, 0)?;
     let data2 = u16_at(bytes, 4)?;
     let data3 = u16_at(bytes, 6)?;
