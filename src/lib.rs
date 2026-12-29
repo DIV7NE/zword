@@ -180,6 +180,7 @@ pub mod macho_fileset;
 pub mod macho_fixups;
 mod macho_unwind;
 pub mod mcp_json;
+pub mod minidump;
 mod mips;
 mod mips_ir;
 pub mod orbis_pkg;
